@@ -1,0 +1,85 @@
+#!/bin/sh
+# Build ez80-gcc: fetch stock GCC, overlay the eZ80 backend, build and
+# install the C compiler.
+#
+# Environment (all optional):
+#   GCC_VERSION  GCC release to build against        (default 16.2.0)
+#   WORK         scratch directory for source/build  (default ./work)
+#   PREFIX       install prefix                      (default $WORK/install)
+#   JOBS         parallel make jobs                  (default: CPU count)
+#   GMP_PREFIX / MPFR_PREFIX / MPC_PREFIX  locations of the GCC host
+#                libraries, if configure can't find them on its own.
+#                With Homebrew these are filled in automatically.
+#   DOWNLOAD_PREREQS=1  build gmp/mpfr/mpc in-tree instead
+#                (runs GCC's contrib/download_prerequisites).
+set -eu
+
+ROOT=$(cd "$(dirname "$0")" && pwd)
+GCC_VERSION=${GCC_VERSION:-16.2.0}
+WORK=${WORK:-$ROOT/work}
+SRC=$WORK/gcc-$GCC_VERSION
+BUILD=$WORK/build-$GCC_VERSION
+PREFIX=${PREFIX:-$WORK/install}
+JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
+
+mkdir -p "$WORK"
+
+# 1. Stock GCC sources.
+if [ ! -d "$SRC" ]; then
+  echo ">> fetching GCC $GCC_VERSION"
+  git clone --depth 1 --branch "releases/gcc-$GCC_VERSION" \
+    https://gcc.gnu.org/git/gcc.git "$SRC"
+fi
+
+# 2. Overlay the backend.  A symlink, so edits in gcc-overlay/ are picked
+#    up by the next `make` without copying.
+DEST=$SRC/gcc/config/ez80
+if [ -e "$DEST" ] && [ ! -L "$DEST" ]; then
+  echo "error: $DEST exists and is not a symlink; move it away first" >&2
+  exit 1
+fi
+ln -sfn "$ROOT/gcc-overlay/gcc/config/ez80" "$DEST"
+
+# 3. Register the target in config.gcc (once).
+if ! grep -q 'cpu_type=ez80' "$SRC/gcc/config.gcc"; then
+  echo ">> patching config.gcc"
+  patch -d "$SRC" -p1 < "$ROOT/patches/config.gcc.patch"
+fi
+
+# 4. Host libraries.
+LIBS=""
+if [ "${DOWNLOAD_PREREQS:-0}" = 1 ]; then
+  [ -d "$SRC/gmp" ] || (cd "$SRC" && ./contrib/download_prerequisites)
+elif command -v brew >/dev/null 2>&1; then
+  for f in gmp mpfr libmpc; do
+    brew list --versions "$f" >/dev/null 2>&1 || {
+      echo "error: brew install gmp mpfr libmpc" >&2; exit 1; }
+  done
+  GMP_PREFIX=${GMP_PREFIX:-$(brew --prefix)}
+  MPFR_PREFIX=${MPFR_PREFIX:-$(brew --prefix)}
+  MPC_PREFIX=${MPC_PREFIX:-$(brew --prefix)}
+fi
+[ -n "${GMP_PREFIX:-}" ] && LIBS="$LIBS --with-gmp=$GMP_PREFIX"
+[ -n "${MPFR_PREFIX:-}" ] && LIBS="$LIBS --with-mpfr=$MPFR_PREFIX"
+[ -n "${MPC_PREFIX:-}" ] && LIBS="$LIBS --with-mpc=$MPC_PREFIX"
+
+# 5. Configure (once), build, install.
+mkdir -p "$BUILD"
+cd "$BUILD"
+if [ ! -f Makefile ]; then
+  echo ">> configuring"
+  # shellcheck disable=SC2086
+  "$SRC/configure" \
+    --target=z80-none-elf \
+    --program-prefix=ez80- \
+    --prefix="$PREFIX" \
+    --enable-languages=c \
+    --disable-nls --disable-libssp --disable-multilib --disable-bootstrap \
+    --disable-werror --without-headers --without-isl \
+    $LIBS
+fi
+echo ">> building (this takes a while the first time)"
+make -j"$JOBS" all-gcc
+make install-gcc
+echo
+echo "Installed: $PREFIX/bin/ez80-gcc"

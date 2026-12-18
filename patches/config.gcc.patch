@@ -1,0 +1,28 @@
+diff --git a/gcc/config.gcc b/gcc/config.gcc
+index 743421768..cfd277d90 100644
+--- a/gcc/config.gcc
++++ b/gcc/config.gcc
+@@ -425,6 +425,9 @@ ft32*)	cpu_type=ft32
+ moxie*)	cpu_type=moxie
+ 	target_has_targetm_common=no
+ 	;;
++z80*)	cpu_type=ez80
++	target_has_targetm_common=no
++	;;
+ fido-*-*)
+ 	cpu_type=m68k
+ 	extra_headers=math-68881.h
+@@ -3686,6 +3689,13 @@ xstormy16-*-elf)
+ 	extra_options=stormy16/stormy16.opt
+ 	tmake_file="stormy16/t-stormy16"
+ 	;;
++z80-*-elf*)
++	gas=yes
++	gnu_ld=yes
++	tm_file="elfos.h newlib-stdint.h ez80/ez80.h"
++	tmake_file="ez80/t-ez80"
++	use_collect2=no
++	;;
+ xtensa*-*-elf*)
+ 	tm_file="${tm_file} elfos.h newlib-stdint.h xtensa/elf.h"
+ 	extra_options="${extra_options} xtensa/elf.opt"
