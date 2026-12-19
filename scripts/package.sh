@@ -61,48 +61,42 @@ cp "$GCC_SRC/COPYING.RUNTIME" "$S/license/COPYING.RUNTIME"
   echo "Built: $(date -u +%Y-%m-%dT%H:%MZ)"
 } > "$S/source-info.txt"
 cat > "$S/README.txt" <<'EOF'
-ez80-gcc: an experimental GCC C compiler for the TI-84 Plus CE (eZ80)
-=====================================================================
+ez80-gcc: a GCC C compiler for the TI-84 Plus CE, for CEdev v15 or newer
+========================================================================
 
-This archive is laid out like CEdev. Extract it into the folder that
-contains your CEdev folder, so its files land in CEdev/bin, CEdev/libexec,
-CEdev/lib and CEdev/share. Nothing CEdev already has is replaced.
+Install
+-------
+This archive holds a CEdev folder containing only the new files. Extract it
+on top of your existing CEdev so they merge in. Nothing CEdev already has
+is replaced.
 
-Needs CEdev v15 or newer (the binutils-based toolchain).
+macOS / Linux, with CEdev at ~/CEdev (otherwise use the folder that
+contains it instead of ~):
 
-Selecting the compiler
-----------------------
-CEdev's makefile needs a small patch that adds a COMPILER setting. From
-inside your CEdev folder:
+    tar -xzf ez80-gcc_*_nightly.tar.gz -C ~
+    cd ~/CEdev && patch -p1 < share/ez80-gcc/makefile.mk.patch
 
-    patch -p1 < share/ez80-gcc/makefile.mk.patch
+Don't double-click the archive in Finder: that makes a separate CEdev
+folder instead of merging into yours.
 
-(On Windows, `patch` comes with Git for Windows.) Then build a project with
+Windows, with CEdev at C:\CEdev: right-click the zip, choose Extract All,
+and enter C:\ as the destination. Then, in Git Bash:
+
+    cd /c/CEdev && patch -p1 < share/ez80-gcc/makefile.mk.patch
+
+Use
+---
+Put COMPILER = gcc in your project's makefile, or build with
 
     make COMPILER=gcc
 
-or put `COMPILER = gcc` in its makefile. C files are compiled by ez80-gcc
-and, with LTO = YES (CEdev's default), optimized together by ez80-gcc's
-LTO; C++, assembly, libraries and linking are unchanged.
+-Oz or -Os is recommended; -O2 is faster but larger.
 
-Without the patch you can still compile a file yourself:
+Experimental: test your program before relying on it, and report problems
+at https://github.com/cagscalclabs/gcc-ez80/issues
 
-    ez80-gcc -S -Os -nostdinc -isystem <CEdev>/include -D__TICE__=1 \
-      -ffunction-sections -fdata-sections foo.c -o src/foo.s
-
-and add the .s file to a project's src folder.
-
-Notes
------
-* Nightly builds are untested on hardware beyond the project's CI and
-  emulator test suites. Report problems at
-  https://github.com/cagscalclabs/gcc-ez80/issues
-* -g is accepted but no debug information is produced. ez80-clang's
-  -mllvm options are accepted and ignored with a warning.
-* GCC is free software under the GPL (license/COPYING3). Programs you
-  compile are not affected: the runtime library is covered by the GCC
-  Runtime Library Exception (license/COPYING.RUNTIME). Source code for
-  this build is listed in source-info.txt.
+License: GPL-3.0-or-later (license/COPYING3). Programs you compile are not
+affected (license/COPYING.RUNTIME). Source for this build: source-info.txt.
 EOF
 
 rm -f "$OUTPUT"

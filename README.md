@@ -12,17 +12,30 @@ It usually produces smaller and faster programs than clang.
 
 ## Install
 
-1. Download the archive for your system from the
-   [nightly release](https://github.com/cagscalclabs/gcc-ez80/releases/tag/nightly).
-2. Extract it into the folder that *contains* your `CEdev` folder. It only
-   adds files; nothing in CEdev is replaced.
-3. Patch CEdev's makefile so it can use gcc. From inside your `CEdev` folder:
+Download the archive for your system from the
+[nightly release](https://github.com/cagscalclabs/gcc-ez80/releases/tag/nightly).
 
-   ```sh
-   patch -p1 < share/ez80-gcc/makefile.mk.patch
-   ```
+The archive holds a `CEdev` folder containing only the new files. Extract it
+on top of your existing CEdev so they merge in; nothing CEdev already has is
+replaced. Then patch CEdev's makefile so it can use gcc.
 
-   (On Windows, `patch` comes with Git for Windows.)
+**macOS / Linux** (if CEdev is at `~/CEdev`; otherwise use the folder that
+contains it instead of `~`):
+
+```sh
+tar -xzf ez80-gcc_*_nightly.tar.gz -C ~
+cd ~/CEdev && patch -p1 < share/ez80-gcc/makefile.mk.patch
+```
+
+Don't double-click the archive in Finder: that makes a separate `CEdev`
+folder instead of merging into yours.
+
+**Windows** (if CEdev is at `C:\CEdev`): right-click the zip, choose
+*Extract All*, and enter `C:\` as the destination. Then, in Git Bash:
+
+```sh
+cd /c/CEdev && patch -p1 < share/ez80-gcc/makefile.mk.patch
+```
 
 ## Use
 

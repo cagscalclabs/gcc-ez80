@@ -379,7 +379,7 @@ jobs:
           cat > notes.md <<EOF
           Automated build of \`${GITHUB_SHA::7}\` on GCC $gcc_ver, $(date -u +'%Y-%m-%d %H:%M UTC').
 
-          Extract the archive for your system into the folder that contains your CEdev (v15 or newer) folder, then see \`CEdev/share/ez80-gcc/README.txt\`.
+          Each archive holds a \`CEdev\` folder with only the new files: extract it on top of your CEdev (v15 or newer) so they merge in, then apply the makefile patch. Step-by-step commands: [README](https://github.com/cagscalclabs/gcc-ez80#install).
 
           | System | Archive |
           |---|---|
