@@ -270,7 +270,7 @@ jobs:
               print(f"| **total (both built)** | **{totals['clang']:,}** | **{totals['gcc']:,}** "
                     f"({totals['gcc'] / totals['clang']:.3f}×) |")
           print()
-          print("Size: total of each build's .8xp/.8xv/.8ek files. KhiCAS does not link with CEdev v15.")
+          print("Size: the binary the CEdev makefile links (bin/NAME.8xp/.8ek/.8xv), summed over a project's programs; installer and data files are not counted.")
           print()
           print("## Details")
           print()

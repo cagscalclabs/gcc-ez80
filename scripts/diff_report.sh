@@ -35,8 +35,6 @@ objdirs() {
 recipe() {
   case $kind in
     example|khicas)
-      # KhiCAS's own CI uses CEdev nightly, whose linker script it needs;
-      # with v15 every file compiles but the link fails.
       extra=()
       [ "$kind" = khicas ] && extra=(APPLANG=en VARIANT=normal)
       if [ -f src/gfx/convimg.yaml ]; then make gfx || return; fi
@@ -59,6 +57,29 @@ recipe() {
       ce-libify build ;;
     *) echo "unknown kind: $kind" >&2; return 2 ;;
   esac
+}
+
+# Prints the total size of the binaries the CEdev makefile linked:
+# bin/$(NAME).8xp/.8ek/.8xv of each program, not the extra files a project
+# makes from them (KhiCAS's app_tools installers, libtexce's case copies,
+# convimg appvars, ce-libify's installer appvars).
+output_bytes() {
+  local dir name f total=0
+  case $kind in
+    libtexce-matrix) dirs=$(ls -d autotests/generated/matrix/*/ 2>/dev/null) ;;
+    *) dirs=. ;;
+  esac
+  for dir in $dirs; do
+    if [ "$kind" = lwip-ce ]; then
+      name=LWIP  # ce-libify's library appvar
+    else
+      name=$(sed -n 's/^NAME[[:space:]]*[:?]*=[[:space:]]*\([^[:space:]]*\).*/\1/p' "$dir/makefile" | head -1)
+    fi
+    for f in "$dir/bin/$name.8xp" "$dir/bin/$name.8ek" "$dir/bin/$name.8xv"; do
+      [ -f "$f" ] && total=$((total + $(wc -c < "$f")))
+    done
+  done
+  echo "$total"
 }
 
 # collect FILE: concatenates the generated assembly under each object
@@ -101,8 +122,7 @@ for compiler in clang gcc; do
   echo "::endgroup::"
   [ $rc = 0 ] || echo "::warning::$kind $(basename "$src"): $compiler build exited $rc (assembly collected anyway)"
 
-  bytes=$(cd "$build" && find . -path '*/bin/*' -type f \( -name '*.8xp' -o -name '*.8xv' -o -name '*.8ek' \) \
-    -exec cat {} + 2>/dev/null | wc -c | tr -d ' ')
+  bytes=$(cd "$build" && output_bytes)
   errors=$(grep -cE 'error:|internal compiler error' "$log")
   asm=$out/asm-$compiler.s
   {
