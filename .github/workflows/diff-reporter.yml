@@ -1,0 +1,256 @@
+name: Diff Reporter
+
+# Data for toolchain developers: builds every CEdev example and each project
+# in LARGE_PROJECTS with COMPILER=clang and COMPILER=gcc, and uploads one
+# artifact per project, asm-<project>, holding:
+#   asm-clang.s  the assembly ez80-clang generated (all files, concatenated)
+#   asm-gcc.s    the same for ez80-gcc
+#   asm.diff     diff -u of the two
+# (see scripts/diff_report.sh).  C++ files are built by ez80-clang in both.
+# A build failure does not fail the run; the summary table reports it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ez80-gcc:
+        description: >-
+          ez80-gcc to use: "build" (from this commit) or a gcc-ez80 release
+          tag (e.g. nightly)
+        default: build
+        type: string
+      lto:
+        description: LTO setting for every build (NO gives one asm file per source file)
+        default: "NO"
+        type: choice
+        options: ["NO", "YES"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diff-reporter-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CEDEV_VERSION: v15.0 # CEdev release the makefile patch targets
+  # Large projects, one per line: <kind> <owner/repo> <ref>.  <kind> selects
+  # the build recipe in scripts/diff_report.sh and names the artifact.
+  # Delete a line to skip that project.
+  LARGE_PROJECTS: |
+    libtexce-matrix Sightem/libtexce master
+    khicas KhiCAS/ti-ce main
+    lwip-ce cagscalclabs/lwip-ce master
+
+jobs:
+  toolchain:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EZ80_GCC: ${{ inputs.ez80-gcc }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        if: inputs.ez80-gcc == 'build'
+        run: sudo apt-get update && sudo apt-get install -y flex m4
+
+      - name: Build ez80-gcc
+        if: inputs.ez80-gcc == 'build'
+        env:
+          JOBS: 4
+          DOWNLOAD_PREREQS: 1
+          INSTALL_TARGET: install-strip-gcc
+          CONFIGURE_EXTRA: --without-zstd
+          LDFLAGS: -static-libstdc++ -static-libgcc
+        run: WORK="$PWD/work" PREFIX="$PWD/work/install" ./build.sh
+
+      - name: Download CEdev ${{ env.CEDEV_VERSION }}
+        run: |
+          gh release download "$CEDEV_VERSION" -R CE-Programming/toolchain -p CEdev-Linux.tar.gz -D "$RUNNER_TEMP"
+          tar -xzf "$RUNNER_TEMP/CEdev-Linux.tar.gz"
+          chmod +x CEdev/bin/* CEdev/binutils/bin/*
+
+      - name: Install ez80-gcc into CEdev
+        run: |
+          if [ "$EZ80_GCC" = build ]; then
+            export CEDEV="$PWD/CEdev" EZ80_GCC="$PWD/work/install/bin/ez80-gcc"
+            sh runtime/build.sh
+            gcc_src=$(ls -d work/gcc-*/ | head -1)
+            scripts/package.sh work/install work/install/lib/ez80-gcc/libez80gcc.a "$gcc_src" "$PWD/ez80-gcc.tar.gz"
+          else
+            gh release download "$EZ80_GCC" -R "$GITHUB_REPOSITORY" -p 'ez80-gcc_linux_*.tar.gz' -O ez80-gcc.tar.gz
+          fi
+          tar -xzf ez80-gcc.tar.gz
+          (cd CEdev && patch -p1 < share/ez80-gcc/makefile.mk.patch)
+          {
+            echo "### ez80-gcc ($EZ80_GCC), LTO=${{ inputs.lto }}"
+            echo '```'
+            cat CEdev/share/ez80-gcc/source-info.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          tar -czf cedev.tar.gz CEdev
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cedev-toolchain
+          path: cedev.tar.gz
+          retention-days: 3
+
+      # One matrix entry per example directory (a makefile next to src/) and
+      # per LARGE_PROJECTS line.
+      - name: List the projects
+        id: matrix
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os
+          items = []
+          for root, dirs, files in sorted(os.walk("CEdev/examples")):
+              dirs.sort()
+              if "makefile" in files and "src" in dirs:
+                  rel = os.path.relpath(root, "CEdev/examples")
+                  items.append({"name": "example-" + rel.replace("/", "-"),
+                                "kind": "example", "path": "examples/" + rel,
+                                "repo": "", "ref": ""})
+          for line in os.environ["LARGE_PROJECTS"].splitlines():
+              if line.strip() and not line.lstrip().startswith("#"):
+                  kind, repo, ref = line.split()
+                  items.append({"name": kind, "kind": kind, "path": "src",
+                                "repo": repo, "ref": ref})
+          print("matrix=" + json.dumps({"include": items}))
+          EOF
+
+  diff:
+    needs: toolchain
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04 # its gcc-14 builds libtexce's C23 case generator
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.toolchain.outputs.matrix) }}
+    env:
+      LTO: ${{ inputs.lto }}
+      JOBS: 4
+      HOST_CC: gcc-14
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: cedev-toolchain
+
+      - name: Set up CEdev
+        run: |
+          tar -xzf cedev.tar.gz -C "$RUNNER_TEMP"
+          echo "CEDEV=$RUNNER_TEMP/CEdev" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/CEdev/bin" >> "$GITHUB_PATH"
+
+      - name: Check out ${{ matrix.repo }}
+        if: matrix.repo != ''
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.ref }}
+          path: src
+          submodules: true # as the projects' own CI
+          persist-credentials: false
+
+      # lwip-ce is built by ce-libify, at the version lwip-ce pins, with
+      # the convbin branch lwip-ce's own CI uses.
+      - name: "[lwip-ce] Check out convbin"
+        if: matrix.kind == 'lwip-ce'
+        uses: actions/checkout@v7
+        with:
+          repository: mateoconlechuga/convbin
+          ref: R_Z80_BYTE012
+          path: convbin
+          submodules: recursive
+          persist-credentials: false
+
+      - name: "[lwip-ce] Set up Go"
+        if: matrix.kind == 'lwip-ce'
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      - name: "[lwip-ce] Install convbin and ce-libify"
+        if: matrix.kind == 'lwip-ce'
+        run: |
+          make -C convbin -j4
+          cp convbin/bin/convbin "$CEDEV/bin/convbin"
+          ref=$(sed -n 's/^CE_LIBIFY_REF=//p' src/.github/ci-versions.env)
+          git clone --depth 1 --branch "${ref:-v1.1.3}" https://github.com/alessiodam/toolchain_libify.git "$RUNNER_TEMP/ce-libify"
+          make -C "$RUNNER_TEMP/ce-libify" install CEDEV="$CEDEV" PYTHON=python3
+          ce-libify --version
+
+      - name: Build with clang and gcc and diff
+        env:
+          KIND: ${{ matrix.kind }}
+          SRC: ${{ matrix.path }}
+        run: |
+          # Examples are in CEdev; large projects are checked out to src.
+          [ "$KIND" = example ] && SRC="$CEDEV/$SRC"
+          scripts/diff_report.sh "$KIND" "$SRC" out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: asm-${{ matrix.name }}
+          path: |
+            out/asm-clang.s
+            out/asm-gcc.s
+            out/asm.diff
+
+  report:
+    needs: diff
+    if: always() && needs.diff.result != 'skipped'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: asm-*
+          path: asm
+
+      - name: Summarize
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import os, re
+          def info(path):
+              d = {}
+              try:
+                  with open(path, errors="replace") as f:
+                      m = re.match(r"; build: (.*)", f.readline())
+                      d = dict(kv.split("=", 1) for kv in m.group(1).split()) if m else {}
+                      f.seek(0)
+                      d["files"] = sum(l.startswith("; =====") for l in f)
+              except OSError:
+                  pass
+              return d
+          def cell(d):
+              if not d:
+                  return "missing"
+              ok = "ok" if d.get("exit") == "0" else f"exit {d.get('exit')}, {d.get('errors')} errors"
+              return f"{ok}; {d['files']} files; {int(d.get('output_bytes', 0)):,} B"
+          print("| project | clang | gcc | output gcc/clang | diff lines |")
+          print("|---|---|---|---|---|")
+          for name in sorted(os.listdir("asm")):
+              p = os.path.join("asm", name)
+              c, g = info(os.path.join(p, "asm-clang.s")), info(os.path.join(p, "asm-gcc.s"))
+              cb, gb = int(c.get("output_bytes", 0) or 0), int(g.get("output_bytes", 0) or 0)
+              ratio = f"{gb / cb:.3f}" if cb and gb else "–"
+              try:
+                  with open(os.path.join(p, "asm.diff"), errors="replace") as f:
+                      dl = sum(1 for l in f if l[:1] in "+-" and l[:3] not in ("+++", "---"))
+              except OSError:
+                  dl = "–"
+              print(f"| {name[4:]} | {cell(c)} | {cell(g)} | {ratio} | {dl} |")
+          print()
+          print("Output bytes: total size of each project's .8xp/.8xv/.8ek files (KhiCAS does not link with CEdev v15).")
+          EOF
