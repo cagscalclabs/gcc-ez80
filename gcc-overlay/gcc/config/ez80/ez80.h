@@ -257,6 +257,14 @@ enum reg_class
 #define PUSH_ROUNDING(BYTES) ez80_push_rounding (BYTES)
 #define ACCUMULATE_OUTGOING_ARGS 0
 
+/* Evaluate call arguments first to last, as ez80-clang does.  The order
+   is unspecified in C, but CEdev code relies on clang's: for example
+   f(randInt(..), randInt(..)) in the graphx sprites_moving example.  GCC
+   would otherwise go last to first because arguments are pushed.  This
+   only changes gimplification order; the push order (the ABI) is
+   unaffected.  */
+#define PUSH_ARGS_REVERSED 0
+
 #define CUMULATIVE_ARGS int
 #define INIT_CUMULATIVE_ARGS(CUM, FNTYPE, LIBNAME, FNDECL, N_NAMED_ARGS) \
   ((CUM) = 0)

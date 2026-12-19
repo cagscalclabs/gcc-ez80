@@ -23,6 +23,16 @@ import sys
 BUILD_TIMEOUT = 600
 TEST_TIMEOUT = 300
 
+# Tests that are not run, with the reason (shown in the log and summary).
+# Keys are paths relative to the copied roots, e.g. "test/regression/x".
+SKIP = {
+    "test/regression/i48routines":
+        "uses ez80-clang-only inline asm constraints (\"iyl\" = immediate "
+        "or IY, \"J\" = immediate 0..255) to call libcrt's 48-bit routines "
+        "with hand-loaded registers; ez80-gcc does not implement clang's "
+        "constraint letters, so GCC rejects the asm as impossible",
+}
+
 
 def run(cmd, log, timeout, env):
     log.write("$ " + " ".join(cmd) + "\n")
@@ -78,6 +88,7 @@ def main():
     env["AUTOTESTER_LIBS_GROUP"] = os.path.abspath(a.libs)
 
     results = []
+    skipped = set()
     for mode in a.compressed.split(","):
         base = os.path.join(os.path.abspath(a.work), f"compressed-{mode}")
         shutil.rmtree(base, ignore_errors=True)
@@ -91,8 +102,13 @@ def main():
             for d, _, files in os.walk(dst):
                 if "autotest.json" in files:
                     rel = os.path.relpath(d, base).replace(os.sep, "/")
+                    if rel in SKIP:
+                        skipped.add(rel)
+                        continue
                     jobs.append((d, f"{rel} [COMPRESSED={mode}]"))
         jobs.sort(key=lambda j: j[1])
+        for rel in sorted(skipped):
+            print(f"SKIP  {rel} [COMPRESSED={mode}]: {SKIP[rel]}", flush=True)
         print(f"== COMPRESSED={mode}: {len(jobs)} tests", flush=True)
         with cf.ThreadPoolExecutor(a.jobs) as pool:
             futs = [pool.submit(one, d, n, mode, logdir, env) for d, n in jobs]
@@ -105,12 +121,17 @@ def main():
     for status, name, log in bad:
         print(f"::group::{status} {name}")
         with open(log, encoding="utf-8", errors="replace") as f:
-            print("".join(f.readlines()[-80:]))
+            lines = f.readlines()
+        errors = [l for l in lines if "error:" in l or "Error " in l]
+        if errors:  # compiler errors are often far above the tail
+            print("--- error lines ---\n" + "".join(errors[:40]) + "--- log tail ---")
+        print("".join(lines[-60:]))
         print("::endgroup::")
 
     counts = {s: sum(r[0] == s for r in results) for s in ("PASS", "FAIL", "BUILD")}
     summary = (f"{counts['PASS']} passed, {counts['FAIL']} failed, "
-               f"{counts['BUILD']} failed to build, of {len(results)}")
+               f"{counts['BUILD']} failed to build, of {len(results)}"
+               f" ({len(skipped)} skipped)")
     print("== " + summary)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as s:
@@ -118,6 +139,9 @@ def main():
             if bad:
                 s.write("| Result | Test |\n|---|---|\n")
                 s.writelines(f"| {st} | `{n}` |\n" for st, n, _ in bad)
+            if skipped:
+                s.write("\n**Skipped**\n\n")
+                s.writelines(f"- `{r}`: {SKIP[r]}\n" for r in sorted(skipped))
     return 1 if bad else 0
 
 

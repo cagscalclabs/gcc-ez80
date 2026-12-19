@@ -127,7 +127,9 @@ are compiled together into one `lto.s` (`ez80-gcc -x lto`), as CEdev does with
 clang bitcode; unused functions are still dropped by `--gc-sections`. C++
 files are built by ez80-clang without LTO. Assembly, libraries and linking are
 unchanged. `CFLAGS` such as `-Oz`, `-Os` and `-O2` are passed through as-is.
-C defaults to `-std=gnu17`, like ez80-clang. ez80-clang's `-mllvm <option>`
+C defaults to `-std=gnu17`, like ez80-clang. As with ez80-clang, a `main`
+that takes parameters is emitted as `__main_argc_argv` (so CEdev's crt0 sets
+up `argc`/`argv`), and call arguments are evaluated left to right. ez80-clang's `-mllvm <option>`
 is accepted and ignored with a warning, and so is `-g` (no debug info).
 
 Large `_BitInt` multiplication, division and float conversions call routines

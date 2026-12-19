@@ -2079,6 +2079,24 @@ ez80_asm_final_postscan_insn (FILE *f, rtx_insn *, rtx *, int)
     }
 }
 
+/* Like ez80-clang (which uses the WebAssembly convention), name a main that
+   takes parameters __main_argc_argv.  CEdev's cedev-obj looks for that
+   symbol to set HAS_MAIN_ARGC_ARGV, and only then does crt0 build argc and
+   argv from Ans before calling it; a plain _main is called with neither.  */
+static tree
+ez80_mangle_decl_assembler_name (tree decl, tree id)
+{
+  if (TREE_CODE (decl) == FUNCTION_DECL
+      && DECL_NAME (decl) && MAIN_NAME_P (DECL_NAME (decl))
+      && TREE_PUBLIC (decl) && DECL_FILE_SCOPE_P (decl))
+    {
+      tree args = TYPE_ARG_TYPES (TREE_TYPE (decl));
+      if (args && TREE_VALUE (args) != void_type_node)
+	return get_identifier ("__main_argc_argv");
+    }
+  return id;
+}
+
 /* CEdev keeps the floating-point environment in an ordinary global,
    __fe_cur_env, which <fenv.h> reads and writes inline and the libm
    routines update.  GCC assumes math builtins write nothing but errno, so
@@ -2564,6 +2582,8 @@ ez80_cannot_substitute_mem_equiv_p (rtx mem)
 #undef  TARGET_CANNOT_SUBSTITUTE_MEM_EQUIV_P
 #define TARGET_CANNOT_SUBSTITUTE_MEM_EQUIV_P ez80_cannot_substitute_mem_equiv_p
 
+#undef  TARGET_MANGLE_DECL_ASSEMBLER_NAME
+#define TARGET_MANGLE_DECL_ASSEMBLER_NAME ez80_mangle_decl_assembler_name
 #undef  TARGET_REF_MAY_ALIAS_ERRNO
 #define TARGET_REF_MAY_ALIAS_ERRNO ez80_ref_may_alias_errno
 #undef  TARGET_MEMBER_TYPE_FORCES_BLK
