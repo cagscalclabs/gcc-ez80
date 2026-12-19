@@ -238,19 +238,45 @@ jobs:
                   return "missing"
               ok = "ok" if d.get("exit") == "0" else f"exit {d.get('exit')}, {d.get('errors')} errors"
               return f"{ok}; {d['files']} files; {int(d.get('output_bytes', 0)):,} B"
-          print("| project | clang | gcc | output gcc/clang | diff lines |")
-          print("|---|---|---|---|---|")
+          def size(d):
+              if not d:
+                  return "missing"
+              b = int(d.get("output_bytes", 0) or 0)
+              if d.get("exit") != "0":
+                  return f"failed ({b:,})" if b else "failed"
+              return f"{b:,}"
+          rows, totals = [], {"clang": 0, "gcc": 0}
           for name in sorted(os.listdir("asm")):
               p = os.path.join("asm", name)
               c, g = info(os.path.join(p, "asm-clang.s")), info(os.path.join(p, "asm-gcc.s"))
               cb, gb = int(c.get("output_bytes", 0) or 0), int(g.get("output_bytes", 0) or 0)
-              ratio = f"{gb / cb:.3f}" if cb and gb else "–"
+              if cb and gb and c.get("exit") == g.get("exit") == "0":
+                  totals["clang"] += cb
+                  totals["gcc"] += gb
               try:
                   with open(os.path.join(p, "asm.diff"), errors="replace") as f:
                       dl = sum(1 for l in f if l[:1] in "+-" and l[:3] not in ("+++", "---"))
               except OSError:
                   dl = "–"
-              print(f"| {name[4:]} | {cell(c)} | {cell(g)} | {ratio} | {dl} |")
+              rows.append((name[4:], c, g, cb, gb, dl))
+
+          print("## Binary sizes (bytes)")
           print()
-          print("Output bytes: total size of each project's .8xp/.8xv/.8ek files (KhiCAS does not link with CEdev v15).")
+          print("| build | clang | gcc |")
+          print("|---|--:|--:|")
+          for name, c, g, *_ in rows:
+              print(f"| {name} | {size(c)} | {size(g)} |")
+          if totals["clang"]:
+              print(f"| **total (both built)** | **{totals['clang']:,}** | **{totals['gcc']:,}** "
+                    f"({totals['gcc'] / totals['clang']:.3f}×) |")
+          print()
+          print("Size: total of each build's .8xp/.8xv/.8ek files. KhiCAS does not link with CEdev v15.")
+          print()
+          print("## Details")
+          print()
+          print("| build | clang | gcc | gcc/clang | diff lines |")
+          print("|---|---|---|---|---|")
+          for name, c, g, cb, gb, dl in rows:
+              ratio = f"{gb / cb:.3f}" if cb and gb else "–"
+              print(f"| {name} | {cell(c)} | {cell(g)} | {ratio} | {dl} |")
           EOF
