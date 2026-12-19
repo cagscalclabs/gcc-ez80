@@ -65,9 +65,9 @@ jobs:
         shell: ${{ matrix.shell }}
     env:
       JOBS: 4
-      # gmp/mpfr/mpc are linked statically (built in-tree; on Windows from
-      # MSYS2's packages) and zstd is left out, so the binaries need
-      # nothing installed on the user's machine.
+      # gmp/mpfr/mpc are built in-tree and linked statically, and zstd is
+      # left out, so the binaries need nothing installed on the user's
+      # machine.
       DOWNLOAD_PREREQS: 1
       INSTALL_TARGET: install-strip-gcc
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -104,9 +104,6 @@ jobs:
             texinfo
             bzip2
             tar
-            mingw-w64-x86_64-gmp
-            mingw-w64-x86_64-mpfr
-            mingw-w64-x86_64-mpc
 
       - name: Build ez80-gcc
         run: |
@@ -118,11 +115,10 @@ jobs:
               export CONFIGURE_EXTRA="--without-zstd" ;;
             Windows)
               git config --global core.longpaths true
-              # GMP 6.3.0's configure fails with MSYS2's current GCC and
-              # headers ("mp_limb_t doesn't seem to work"), so use MSYS2's
-              # own gmp/mpfr/mpc packages; -static links their .a files.
-              export DOWNLOAD_PREREQS=0
-              export CONFIGURE_EXTRA="--without-zstd --disable-shared --with-gmp=/mingw64 --with-mpfr=/mingw64 --with-mpc=/mingw64"
+              export CONFIGURE_EXTRA="--without-zstd --disable-shared"
+              # GMP 6.3.0's configure has pre-C23 test programs, and MSYS2's
+              # GCC 15+ defaults to C23.
+              export CFLAGS="-g -O2 -std=gnu17"
               export LDFLAGS="-static -static-libgcc -static-libstdc++" ;;
           esac
           export WORK="$PWD/work" PREFIX="$PWD/work/install"

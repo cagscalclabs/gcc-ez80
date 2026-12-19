@@ -86,8 +86,13 @@ mkdir -p "$BUILD"
 cd "$BUILD"
 if [ ! -f Makefile ]; then
   echo ">> configuring"
+  # Run configure through a relative path ($BUILD and $SRC are siblings
+  # under $WORK) so srcdir stays relative.  In-tree GMP's configure writes
+  # `#include "$srcdir/gmp-h.in"` into its test programs; with an absolute
+  # MSYS2 path (/d/a/...) the native Windows compiler can't open it, and
+  # configure fails with "mp_limb_t doesn't seem to work".
   # shellcheck disable=SC2086
-  "$SRC/configure" \
+  "../$(basename "$SRC")/configure" \
     --target=z80-none-elf \
     --program-prefix=ez80- \
     --prefix="$PREFIX" \
