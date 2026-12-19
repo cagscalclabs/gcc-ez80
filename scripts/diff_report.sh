@@ -7,17 +7,19 @@
 # path order, each one under a "; ===== <source path> =====" header.  The
 # first lines record the build result ("; build: ..."); diff-reporter.yml's
 # report job reads them.  C++ is built by ez80-clang in both builds.
+# Projects build with their own settings (LTO included): with LTO the C code
+# is one lto.s, without it one section per source file.
 #
 # usage: diff_report.sh KIND SRC OUT
 #   KIND  example | libtexce-matrix | khicas | lwip-ce
 #   SRC   pristine project directory (copied before each build)
 #   OUT   output directory
-# env: CEDEV (its bin/ must be on PATH), LTO (default NO), JOBS (default 4),
+# env: CEDEV (its bin/ must be on PATH), JOBS (default 4),
 #      HOST_CC (host C23 compiler for libtexce's case generator, default cc)
 set -uo pipefail
 
 kind=$1 src=$(cd "$2" && pwd) out=$3
-: "${LTO:=NO}" "${JOBS:=4}" "${HOST_CC:=cc}"
+: "${JOBS:=4}" "${HOST_CC:=cc}"
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 # Both builds run in the same directory, so paths in the assembly match.
@@ -38,16 +40,18 @@ recipe() {
       extra=()
       if [ "$kind" = khicas ]; then
         extra=(APPLANG=en VARIANT=normal)
-        if [ "$COMPILER" = gcc ]; then
-          # src/graphic.c defines sdk_rgb as a C99 plain `inline` with no
-          # extern declaration, so no out-of-line copy exists; clang inlines
-          # every call, ez80-gcc at -Oz does not and the link fails.  GNU89
-          # inline semantics emit the out-of-line copy.
-          sed 's/^CFLAGS = /CFLAGS = -fgnu89-inline /' makefile > makefile.tmp && mv makefile.tmp makefile
-        fi
+        # src/graphic.c defines sdk_rgb and my_min with a plain C99 `inline`
+        # and no extern declaration, so no out-of-line copy exists: clang
+        # inlines every call, ez80-gcc does not and the link fails.  Make
+        # them `static inline` (as k_csdk.c's sdk_rgb is), in both builds so
+        # both compile the same source.
+        sed 's/^inline /static inline /' src/graphic.c > src/graphic.c.tmp && mv src/graphic.c.tmp src/graphic.c
+        # Its LTOFLAGS (?=) adds clang-only flags; gcc gets plain CFLAGS,
+        # as lwip-ce's ce-libify.toml does.
+        [ "$COMPILER" = gcc ] && extra+=('LTOFLAGS=$(CFLAGS)')
       fi
       if [ -f src/gfx/convimg.yaml ]; then make gfx || return; fi
-      make -k -j"$JOBS" LTO="$LTO" "${extra[@]}" ;;
+      make -k -j"$JOBS" "${extra[@]}" ;;
     libtexce-matrix)
       # The autotest "matrix" suite: one program per case, all sharing src/tex.
       make -C autotests generate CC="$HOST_CC" || return
@@ -57,12 +61,11 @@ recipe() {
           # A clang-only flag in the case template.
           sed 's/-fno-addrsig//' "$d/makefile" > "$d/makefile.tmp" && mv "$d/makefile.tmp" "$d/makefile"
         fi
-        make -k -C "$d" -j"$JOBS" LTO="$LTO" || rc=$?
+        make -k -C "$d" -j"$JOBS" || rc=$?
       done
       return $rc ;;
     lwip-ce)
       # Built by ce-libify from ce-libify.toml's [app.make].
-      sed "s/^LTO *=.*/LTO = \"$LTO\"/" ce-libify.toml > ce-libify.toml.tmp && mv ce-libify.toml.tmp ce-libify.toml
       ce-libify build ;;
     *) echo "unknown kind: $kind" >&2; return 2 ;;
   esac
@@ -71,7 +74,7 @@ recipe() {
 # Prints the total size of the binaries the CEdev makefile linked:
 # bin/$(NAME).8xp/.8ek/.8xv of each program, not the extra files a project
 # makes from them (KhiCAS's app_tools installers, libtexce's case copies,
-# convimg appvars, ce-libify's installer appvars).
+# convimg appvars, ce-libify's stub and installer appvars).
 output_bytes() {
   local dir name f total=0
   case $kind in
@@ -80,7 +83,9 @@ output_bytes() {
   esac
   for dir in $dirs; do
     if [ "$kind" = lwip-ce ]; then
-      name=LWIP  # ce-libify's library appvar
+      # ce-libify links the library as an app, named in [app]; bin/LWIP.8xv
+      # is only the libload stub.
+      name=$(python3 -c 'import tomllib; print(tomllib.load(open("ce-libify.toml", "rb"))["app"]["name"])')
     else
       name=$(sed -n 's/^NAME[[:space:]]*[:?]*=[[:space:]]*\([^[:space:]]*\).*/\1/p' "$dir/makefile" | head -1)
     fi
@@ -135,7 +140,7 @@ for compiler in clang gcc; do
   errors=$(grep -cE 'error:|internal compiler error' "$log")
   asm=$out/asm-$compiler.s
   {
-    echo "; build: compiler=$compiler exit=$rc errors=$errors output_bytes=$bytes lto=$LTO"
+    echo "; build: compiler=$compiler exit=$rc errors=$errors output_bytes=$bytes"
     echo "; $("${CEDEV:-}/bin/ez80-$compiler" --version 2>/dev/null | head -1)"
   } > "$asm"
   (cd "$build" && collect "$asm")

@@ -18,11 +18,6 @@ on:
           "build" to build it from this commit (adds ~30+ minutes)
         default: nightly
         type: string
-      lto:
-        description: LTO setting for every build (NO gives one asm file per source file)
-        default: "NO"
-        type: choice
-        options: ["NO", "YES"]
 
 permissions:
   contents: read
@@ -88,7 +83,7 @@ jobs:
           tar -xzf ez80-gcc.tar.gz
           (cd CEdev && patch -p1 < share/ez80-gcc/makefile.mk.patch)
           {
-            echo "### ez80-gcc ($EZ80_GCC), LTO=${{ inputs.lto }}"
+            echo "### ez80-gcc ($EZ80_GCC)"
             echo '```'
             cat CEdev/share/ez80-gcc/source-info.txt
             echo '```'
@@ -134,7 +129,6 @@ jobs:
       max-parallel: 20
       matrix: ${{ fromJSON(needs.toolchain.outputs.matrix) }}
     env:
-      LTO: ${{ inputs.lto }}
       JOBS: 4
     steps:
       - uses: actions/checkout@v7
