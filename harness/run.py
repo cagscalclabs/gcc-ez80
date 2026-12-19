@@ -12,7 +12,7 @@ CEBOX = _need("CEBOX", "the CEbox binary")
 ROM = _need("CE_ROM", "a TI-84 Plus CE ROM image you dumped yourself")
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAMES = ["add3", "sum", "copy", "clamp", "my_strlen", "dot", "twocalls", "bump",
-         "mix8", "unpack", "find_runs", "dim1555"]
+         "mix8", "unpack", "find_runs", "dim1555", "ops16"]
 
 
 class CB:

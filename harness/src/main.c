@@ -28,12 +28,13 @@ struct Decoded {
   uint8_t p##mix8(unsigned, unsigned);                                       \
   void p##unpack(uint8_t *, const uint8_t *);                                \
   void p##find_runs(struct Decoded *, uint8_t);                              \
-  uint16_t p##dim1555(uint16_t, unsigned);
+  uint16_t p##dim1555(uint16_t, unsigned);                                   \
+  uint16_t p##ops16(uint16_t, uint16_t, uint8_t);
 DECL(c_)
 DECL(g_)
 
 enum { T_ADD3, T_SUM, T_COPY, T_CLAMP, T_STRLEN, T_DOT, T_TWOCALLS, T_BUMP,
-       T_MIX8, T_UNPACK, T_FINDRUNS, T_DIM1555, T_COUNT };
+       T_MIX8, T_UNPACK, T_FINDRUNS, T_DIM1555, T_OPS16, T_COUNT };
 
 int sink_log[8];
 int sink_n;
@@ -189,6 +190,17 @@ static void test_all(int rounds) {
       unsigned light = rnd() % 65;
       check(T_DIM1555, c_dim1555(col, light) == g_dim1555(col, light));
     }
+
+    {
+      static const uint16_t edge[] = { 0, 1, 0x7FFF, 0x8000, 0xFFFF, 0x1234,
+                                       300, 0xFF00 };
+      uint16_t x = rnd(), y = rnd();
+      uint8_t s = rnd();
+      if (!(s & 3)) x = edge[(s >> 2) & 7];
+      if (!(s & 12)) y = edge[(s >> 4) & 7];
+      if ((s & 0x70) == 0x70) y = x;
+      check(T_OPS16, c_ops16(x, y, s) == g_ops16(x, y, s));
+    }
   }
 }
 
@@ -232,6 +244,7 @@ static void bench_all(void) {
   BENCH(T_UNPACK, unpack, img_c, packed);
   BENCH(T_FINDRUNS, find_runs, &dec_c, 16);
   BENCH(T_DIM1555, dim1555, 0x7BEF, 40);
+  BENCH(T_OPS16, ops16, 1234, 4321, 5);
 }
 
 int main(void) {

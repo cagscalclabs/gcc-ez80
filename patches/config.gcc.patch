@@ -12,7 +12,7 @@ index 743421768..cfd277d90 100644
  fido-*-*)
  	cpu_type=m68k
  	extra_headers=math-68881.h
-@@ -3686,6 +3689,13 @@ xstormy16-*-elf)
+@@ -3686,6 +3689,15 @@ xstormy16-*-elf)
  	extra_options=stormy16/stormy16.opt
  	tmake_file="stormy16/t-stormy16"
  	;;
@@ -21,6 +21,8 @@ index 743421768..cfd277d90 100644
 +	gnu_ld=yes
 +	tm_file="elfos.h newlib-stdint.h ez80/ez80.h"
 +	tmake_file="ez80/t-ez80"
++	c_target_objs="ez80-c.o"
++	cxx_target_objs="ez80-c.o"
 +	use_collect2=no
 +	;;
  xtensa*-*-elf*)

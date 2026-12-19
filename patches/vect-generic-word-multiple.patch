@@ -1,0 +1,16 @@
+diff --git a/gcc/tree-vect-generic.cc b/gcc/tree-vect-generic.cc
+index f25d207b3..3523b19c9 100644
+--- a/gcc/tree-vect-generic.cc
++++ b/gcc/tree-vect-generic.cc
+@@ -346,7 +346,10 @@ expand_vector_parallel (gimple_stmt_iterator *gsi, elem_op_func f, tree type,
+      the operation an element at a time.  Else, if the vector is wider than
+      one word, do it a word at a time; finally, if the vector is smaller
+      than one word, do it as a scalar.  */
+-  if (TYPE_MODE (TREE_TYPE (type)) == word_mode)
++  /* Also element by element when the word size does not divide the
++     vector size (e.g. 3-byte words), so it has no whole words.  */
++  if (TYPE_MODE (TREE_TYPE (type)) == word_mode
++      || tree_to_uhwi (TYPE_SIZE_UNIT (type)) % UNITS_PER_WORD != 0)
+      return expand_vector_piecewise (gsi, f,
+ 				     type, TREE_TYPE (type),
+ 				     a, b, code, true);

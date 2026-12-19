@@ -1,0 +1,40 @@
+diff --git a/gcc/c/c-parser.cc b/gcc/c/c-parser.cc
+index 4cf2d8851..38169721c 100644
+--- a/gcc/c/c-parser.cc
++++ b/gcc/c/c-parser.cc
+@@ -2890,6 +2890,7 @@ c_parser_declaration_or_fndef (c_parser *parser, bool fndef_ok,
+ 	    }
+ 	  /* Having seen a data definition, there cannot now be a
+ 	     function definition.  */
++	  bool fndef_was_ok = fndef_ok;
+ 	  fndef_ok = false;
+ 	  if (c_parser_next_token_is_keyword (parser, RID_ASM))
+ 	    asm_name = c_parser_simple_asm_expr (parser);
+@@ -2899,8 +2900,17 @@ c_parser_declaration_or_fndef (c_parser *parser, bool fndef_ok,
+ 	      if (c_parser_next_token_is (parser, CPP_OPEN_BRACE))
+ 		{
+ 		  /* This means there is an attribute specifier after
+-		     the declarator in a function definition.  Provide
+-		     some more information for the user.  */
++		     the declarator in a function definition.  Clang
++		     accepts this and applies the attributes to the
++		     function; headers written for it (such as CEdev's)
++		     rely on that, so do the same.  */
++		  if (fndef_was_ok && !asm_name)
++		    {
++		      all_prefix_attrs = chainon (postfix_attrs,
++						  all_prefix_attrs);
++		      fndef_ok = true;
++		      goto function_definition;
++		    }
+ 		  error_at (here, "attributes should be specified before the "
+ 			    "declarator in a function definition");
+ 		  c_parser_skip_to_end_of_block_or_statement (parser);
+@@ -3214,6 +3224,7 @@ c_parser_declaration_or_fndef (c_parser *parser, bool fndef_ok,
+ 	    }
+ 	  return result;
+ 	}
++    function_definition:
+       /* Function definition (nested or otherwise).  */
+       if (nested)
+ 	{

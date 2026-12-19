@@ -11,6 +11,11 @@
 /shards-gcc/src/
 /shards-gcc/obj/
 /shards-gcc/bin/
+/abitest/obj/
+/abitest/bin/
+/abitest/src/abi_*.s
+/bitint/obj/
+/bitint/bin/
 
 # Never commit calculator ROMs or OS/library images
 *.rom

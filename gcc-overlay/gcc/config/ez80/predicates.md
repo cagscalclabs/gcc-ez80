@@ -24,6 +24,14 @@
        (and (match_code "mem")
 	    (match_test "ez80_legitimate_mem_p (op, false)"))))
 
+;; Second operand of an accumulator operation: never the accumulator itself
+;; (the first operand is already tied to A, so A here cannot be allocated).
+(define_predicate "ez80_qi_src_operand"
+  (and (match_operand 0 "ez80_general_operand")
+       (not (and (match_code "reg")
+		 (match_test "REGNO (op) == A_REGNUM
+			      && !lra_in_progress && !reload_completed")))))
+
 (define_predicate "ez80_nonimmediate_operand"
   (ior (match_operand 0 "register_operand")
        (and (match_code "mem")
@@ -64,3 +72,10 @@
 (define_predicate "ez80_byte_mask_operand"
   (and (match_code "const_int")
        (match_test "(INTVAL (op) & 0xffffff) <= 0xff")))
+
+(define_predicate "ez80_eq_operator"
+  (match_code "eq,ne"))
+
+(define_predicate "ez80_const0_operand"
+  (and (match_code "const_int")
+       (match_test "INTVAL (op) == 0")))

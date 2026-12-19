@@ -45,10 +45,30 @@
   (and (match_code "const_int")
        (match_test "ival == 0")))
 
+(define_constraint "K1"
+  "The constant one (an inlined 16-bit arithmetic right shift)."
+  (and (match_code "const_int")
+       (match_test "ival == 1")))
+
+(define_constraint "Kr"
+  "An inlined 16-bit logical right shift count: 1 or 8."
+  (and (match_code "const_int")
+       (match_test "ival == 1 || ival == 8")))
+
+(define_constraint "Kl"
+  "An inlined 16-bit left shift count: 1..3 or 8..10."
+  (and (match_code "const_int")
+       (match_test "IN_RANGE (ival, 1, 3) || IN_RANGE (ival, 8, 10)")))
+
 (define_memory_constraint "Qs"
   "Memory addressed by (hl), (ix+d) or (iy+d)."
   (and (match_code "mem")
        (match_test "ez80_simple_mem_p (op)")))
+
+(define_memory_constraint "Qj"
+  "Like Qs, but an (ix+d) displacement must be directly encodable."
+  (and (match_code "mem")
+       (match_test "ez80_near_mem_p (op)")))
 
 (define_memory_constraint "Qn"
   "Memory at an absolute address."

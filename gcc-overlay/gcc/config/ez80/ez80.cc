@@ -48,17 +48,25 @@
 #include "insn-attr.h"
 #include "function.h"
 #include "optabs.h"
+#include "gimple.h"
+#include "gimplify.h"
+#include "fold-const.h"
+#include "langhooks.h"
+#include "tree-ssa-alias.h"
+#include "targhooks.h"
+#include "function-abi.h"
+#include "rtl-iter.h"
 
 /* This file should be included last.  */
 #include "target-def.h"
 
 /* Register names by mode.  */
 static const char *const ez80_qi_names[FIRST_PSEUDO_REGISTER]
-  = { "a", "c", "l", "e", "iyl", "ixl", "?", "?", "?" };
+  = { "a", "l", "e", "c", "iyl", "ixl", "?", "?", "?" };
 static const char *const ez80_hi_names[FIRST_PSEUDO_REGISTER]
-  = { "?", "b", "h", "d", "iyh", "ixh", "?", "?", "?" };
+  = { "?", "h", "d", "b", "iyh", "ixh", "?", "?", "?" };
 static const char *const ez80_wide_names[FIRST_PSEUDO_REGISTER]
-  = { "af", "bc", "hl", "de", "iy", "ix", "sp", "?ap", "?fp" };
+  = { "af", "hl", "de", "bc", "iy", "ix", "sp", "?ap", "?fp" };
 
 /* Size of a value in bytes, for modes we keep in one register.  */
 static inline bool
@@ -84,12 +92,19 @@ ez80_hard_regno_mode_ok (unsigned int regno, machine_mode mode)
     case EZ80_A:
       return mode == QImode;
     case EZ80_HL:
-      /* SImode lives in E:UHL (HL plus the low byte of DE), matching
-	 the CEdev ABI for `long'.  */
-      if (mode == SImode)
+      /* The CEdev ABI register groups starting at HL:
+	   long/float      E:UHL
+	   __int48         UDE:UHL
+	   long long/long double  BC:UDE:UHL  */
+      if (mode == SImode || mode == SFmode || mode == PDImode
+	  || mode == DImode || mode == DFmode)
+	return true;
+      return mode == QImode || mode == HImode || mode == PSImode;
+    case EZ80_BC:
+      /* UIY:UBC, the second operand of the __int48 helpers.  */
+      if (mode == PDImode)
 	return true;
       /* Fall through.  */
-    case EZ80_BC:
     case EZ80_DE:
       return mode == QImode || mode == HImode || mode == PSImode;
     case EZ80_IY:
@@ -105,8 +120,37 @@ ez80_modes_tieable_p (machine_mode m1, machine_mode m2)
 {
   if (m1 == m2)
     return true;
-  return ((m1 == HImode || m1 == PSImode)
-	  && (m2 == HImode || m2 == PSImode));
+  if ((m1 == HImode || m1 == PSImode) && (m2 == HImode || m2 == PSImode))
+    return true;
+  if ((m1 == SImode || m1 == SFmode) && (m2 == SImode || m2 == SFmode))
+    return true;
+  return ((m1 == DImode || m1 == DFmode) && (m2 == DImode || m2 == DFmode));
+}
+
+/* The 24- and 48-bit partial integer modes are real types here
+   (int and __int48).  */
+static bool
+ez80_scalar_mode_supported_p (scalar_mode mode)
+{
+  if (mode == PSImode || mode == PDImode)
+    return true;
+  return default_scalar_mode_supported_p (mode);
+}
+
+/* Highest byte offset touched when accessing a MODE value at (base + d):
+   values are moved 3 bytes at a time, and the last 2 bytes of a 64-bit
+   value are stored a byte at a time.  */
+static int
+ez80_last_byte_offset (machine_mode mode)
+{
+  switch (GET_MODE_SIZE (mode))
+    {
+    case 2: return 1;	/* HImode stores write d, d+1.  */
+    case 4: return 3;	/* E at d+3.  */
+    case 6: return 3;	/* Second 24-bit word at d+3.  */
+    case 8: return 7;	/* C at d+6, B at d+7.  */
+    default: return 0;
+    }
 }
 
 static bool
@@ -192,7 +236,13 @@ ez80_legitimate_address_p (machine_mode mode, rtx x, bool strict,
       unsigned r = REGNO (XEXP (x, 0));
       if (r == EZ80_AP || r == EZ80_FP)
 	return true;
-      return d >= -128 && d + (size > 4 ? 4 : size) - 1 <= 127;
+      /* Frame slots beyond IX's 8-bit displacement are still legitimate:
+	 final temporarily moves IX (ez80_final_prescan_insn).  Without this
+	 LRA needs a spare register for every far slot and, in big frames,
+	 loops spilling those address registers to more far slots.  */
+      if (r == EZ80_IX)
+	return IN_RANGE (d, -0x800000, 0x7fffff);
+      return d >= -128 && d + ez80_last_byte_offset (mode) <= 127;
     }
   if (ez80_absolute_address_p (x))
     return !wide;
@@ -203,8 +253,24 @@ ez80_legitimate_address_p (machine_mode mode, rtx x, bool strict,
 
 /* MEM with (hl), (ix+d) or (iy+d) addressing (or something the register
    allocator will turn into one).  */
+static bool ez80_simple_mem_1 (rtx, bool);
+
 bool
 ez80_simple_mem_p (rtx op)
+{
+  return ez80_simple_mem_1 (op, true);
+}
+
+/* Like ez80_simple_mem_p, but (ix+d) must be directly encodable.  For
+   jump insns, where final cannot restore IX after the branch.  */
+bool
+ez80_near_mem_p (rtx op)
+{
+  return ez80_simple_mem_1 (op, false);
+}
+
+static bool
+ez80_simple_mem_1 (rtx op, bool far_ok)
 {
   if (!MEM_P (op))
     return false;
@@ -236,8 +302,9 @@ ez80_simple_mem_p (rtx op)
 	return true;
       if (HARD_REGISTER_NUM_P (r) && r != EZ80_IX && r != EZ80_IY)
 	return false;
-      int size = GET_MODE_SIZE (GET_MODE (op));
-      return d >= -128 && d + (size > 4 ? 4 : size) - 1 <= 127;
+      if (far_ok && r == EZ80_IX)
+	return true;
+      return d >= -128 && d + ez80_last_byte_offset (GET_MODE (op)) <= 127;
     }
   return false;
 }
@@ -300,13 +367,39 @@ ez80_function_value_regno_p (const unsigned int regno)
   return regno == EZ80_A || regno == EZ80_HL;
 }
 
+/* As ez80-clang: every struct, union and complex value is returned
+   through a hidden pointer; scalars of up to 8 bytes come back in
+   registers.  */
 static bool
 ez80_return_in_memory (const_tree type, const_tree)
 {
   HOST_WIDE_INT size = int_size_in_bytes (type);
-  if (AGGREGATE_TYPE_P (type) || size < 0)
+  if (AGGREGATE_TYPE_P (type) || TREE_CODE (type) == COMPLEX_TYPE
+      || size < 0)
     return true;
-  return size > 4;
+  return size > 8;
+}
+
+/* va_arg: arguments occupy whole 3-byte stack slots, so the pointer
+   advances by the argument size rounded up to a multiple of 3 (the
+   generic code only rounds to PARM_BOUNDARY).  */
+static tree
+ez80_gimplify_va_arg_expr (tree valist, tree type, gimple_seq *pre_p,
+			   gimple_seq *)
+{
+  /* Variable-sized types are passed by invisible reference.  */
+  bool indirect = pass_va_arg_by_reference (type);
+  tree ptype = build_pointer_type (type);
+  HOST_WIDE_INT size = indirect ? UNITS_PER_WORD : int_size_in_bytes (type);
+  gcc_assert (size >= 0);
+  HOST_WIDE_INT rsize = (size + 2) / 3 * 3;
+  tree ap = get_initialized_tmp_var (valist, pre_p, NULL);
+  tree next = fold_build_pointer_plus_hwi (ap, rsize);
+  gimplify_assign (unshare_expr (valist), next, pre_p);
+  tree addr = fold_convert (indirect ? build_pointer_type (ptype) : ptype, ap);
+  if (indirect)
+    addr = build_va_arg_indirect_ref (addr);
+  return build_va_arg_indirect_ref (addr);
 }
 
 poly_int64
@@ -439,6 +532,22 @@ ez80_option_override (void)
   /* Store merging assumes power-of-two word sizes (and loops forever
      with 24-bit words).  */
   flag_store_merging = 0;
+  /* lower-subreg splits __int48 into two 3-byte words and then cannot
+     handle 2-byte subregs that straddle them (unions of int48_t and
+     uint16_t[3]).  Wide values live in fixed helper registers anyway.  */
+  /* No debug info is emitted for this target.  CEdev's `make debug' asks
+     for DWARF (-gdwarf-5 -g3); warn and build without it instead of
+     failing.  (A bare -g already gets the generic warning.)  */
+  if (write_symbols != NO_DEBUG)
+    {
+      warning (0, "debug information is not supported for this target; "
+		  "ignoring %<-g%> options");
+      write_symbols = NO_DEBUG;
+      debug_info_level = DINFO_LEVEL_NONE;
+    }
+
+  flag_split_wide_types = 0;
+  flag_split_wide_types_early = 0;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -475,7 +584,8 @@ ez80_print_operand_address (FILE *file, machine_mode, rtx x)
      L  low byte register name (c, e, l, iyl)
      H  high byte register name (b, d, h, iyh)
      W  pair name, whatever the mode
-     D  memory operand displaced by +1 (second byte of a HImode store)  */
+     D  memory operand displaced by +1 (second byte of a HImode store)
+     T, S, U  memory operand displaced by +3, +6, +7  */
 static void
 ez80_print_operand (FILE *file, rtx x, int code)
 {
@@ -503,11 +613,20 @@ ez80_print_operand (FILE *file, rtx x, int code)
 	  addr = plus_constant (Pmode, addr, 1);
 	else if (code == 'T')
 	  addr = plus_constant (Pmode, addr, 3);
+	else if (code == 'S')
+	  addr = plus_constant (Pmode, addr, 6);
+	else if (code == 'U')
+	  addr = plus_constant (Pmode, addr, 7);
 	ez80_print_operand_address (file, GET_MODE (x), addr);
 	return;
       }
     case CONST_INT:
-      fprintf (file, HOST_WIDE_INT_PRINT_DEC, INTVAL (x));
+      if (code == 'L')
+	fprintf (file, "%d", (int) (INTVAL (x) & 0xff));
+      else if (code == 'H')
+	fprintf (file, "%d", (int) ((INTVAL (x) >> 8) & 0xff));
+      else
+	fprintf (file, HOST_WIDE_INT_PRINT_DEC, INTVAL (x));
       return;
     default:
       output_addr_const (file, x);
@@ -569,15 +688,34 @@ ez80_output_movwide (rtx *ops, machine_mode mode)
   return "ld\t%0, %1";
 }
 
+/* The target bit pattern of a scalar constant X of mode MODE (integer or
+   float), as a 64-bit integer.  */
+static unsigned HOST_WIDE_INT
+ez80_const_bits (rtx x, machine_mode mode)
+{
+  if (CONST_INT_P (x))
+    return UINTVAL (x);
+  gcc_assert (CONST_DOUBLE_P (x));
+  long l[2];
+  if (mode == SFmode)
+    {
+      REAL_VALUE_TO_TARGET_SINGLE (*CONST_DOUBLE_REAL_VALUE (x), l[0]);
+      return (unsigned HOST_WIDE_INT) (l[0] & 0xffffffff);
+    }
+  REAL_VALUE_TO_TARGET_DOUBLE (*CONST_DOUBLE_REAL_VALUE (x), l);
+  return ((unsigned HOST_WIDE_INT) (l[0] & 0xffffffff)
+	  | ((unsigned HOST_WIDE_INT) (l[1] & 0xffffffff) << 32));
+}
+
 const char *
 ez80_output_movsi (rtx *ops)
 {
   rtx dst = ops[0], src = ops[1];
   if (REG_P (dst) && REG_P (src))
     return "";
-  if (REG_P (dst) && CONST_INT_P (src))
+  if (REG_P (dst) && (CONST_INT_P (src) || CONST_DOUBLE_P (src)))
     {
-      HOST_WIDE_INT v = INTVAL (src);
+      HOST_WIDE_INT v = ez80_const_bits (src, GET_MODE (dst));
       rtx p[2];
       p[0] = GEN_INT (v & 0xffffff);
       p[1] = GEN_INT ((v >> 24) & 0xff);
@@ -591,6 +729,99 @@ ez80_output_movsi (rtx *ops)
   if (REG_P (dst))
     return "ld\thl, %1\n\tld\te, %T1";
   return "ld\t%0, hl\n\tld\t%T0, e";
+}
+
+/* 48-bit moves.  The value lives in UDE:UHL or UIY:UBC.  */
+const char *
+ez80_output_movpdi (rtx *ops)
+{
+  rtx dst = ops[0], src = ops[1];
+  bool dst_hl = REG_P (dst) && REGNO (dst) == EZ80_HL;
+  bool src_hl = REG_P (src) && REGNO (src) == EZ80_HL;
+  if (REG_P (dst) && REG_P (src))
+    {
+      if (REGNO (dst) == REGNO (src))
+	return "";
+      return src_hl ? "push\thl\n\tpop\tbc\n\tpush\tde\n\tpop\tiy"
+		    : "push\tbc\n\tpop\thl\n\tpush\tiy\n\tpop\tde";
+    }
+  if (REG_P (dst) && CONST_INT_P (src))
+    {
+      HOST_WIDE_INT v = INTVAL (src);
+      rtx p[2];
+      p[0] = GEN_INT (v & 0xffffff);
+      p[1] = GEN_INT ((v >> 24) & 0xffffff);
+      output_asm_insn (dst_hl ? "ld\thl, %0\n\tld\tde, %1"
+			      : "ld\tbc, %0\n\tld\tiy, %1", p);
+      return "";
+    }
+  if (REG_P (dst))
+    /* For UIY:UBC loads through IY, IY is written last.  */
+    return dst_hl ? "ld\thl, %1\n\tld\tde, %T1"
+		  : "ld\tbc, %1\n\tld\tiy, %T1";
+  return src_hl ? "ld\t%0, hl\n\tld\t%T0, de"
+		: "ld\t%0, bc\n\tld\t%T0, iy";
+}
+
+/* 64-bit moves (long long, long double), always in BC:UDE:UHL.  Only
+   the low 16 bits of BC belong to the value, so stores write C and B
+   separately.  */
+const char *
+ez80_output_movdi (rtx *ops)
+{
+  rtx dst = ops[0], src = ops[1];
+  if (REG_P (dst) && REG_P (src))
+    return "";
+  if (REG_P (dst) && (CONST_INT_P (src) || CONST_DOUBLE_P (src)))
+    {
+      unsigned HOST_WIDE_INT v = ez80_const_bits (src, GET_MODE (dst));
+      rtx p[3];
+      p[0] = GEN_INT (v & 0xffffff);
+      p[1] = GEN_INT ((v >> 24) & 0xffffff);
+      p[2] = GEN_INT ((v >> 48) & 0xffff);
+      if ((v & 0xffffff) == 0)
+	output_asm_insn ("or\ta, a\n\tsbc\thl, hl", p);
+      else
+	output_asm_insn ("ld\thl, %0", p);
+      output_asm_insn ("ld\tde, %1\n\tld\tbc, %2", p);
+      return "";
+    }
+  if (REG_P (dst))
+    return "ld\thl, %1\n\tld\tde, %T1\n\tld\tbc, %S1";
+  return "ld\t%0, hl\n\tld\t%T0, de\n\tld\t%S0, c\n\tld\t%U0, b";
+}
+
+/* Pop N bytes of helper arguments into IY.  */
+const char *
+ez80_output_pop_iy (rtx *ops)
+{
+  HOST_WIDE_INT n = INTVAL (ops[0]);
+  /* combine-stack-adjustments can merge this pop with a following
+     argument-area allocation, leaving a net decrement.  */
+  if (n < 0)
+    {
+      for (n = -n; n >= 3; n -= 3)
+	output_asm_insn ("push\tiy", ops);
+      for (; n > 0; n--)
+	output_asm_insn ("dec\tsp", ops);
+      return "";
+    }
+  for (; n >= 3; n -= 3)
+    output_asm_insn ("pop\tiy", ops);
+  for (; n > 0; n--)
+    output_asm_insn ("inc\tsp", ops);
+  return "";
+}
+
+/* Length of an SP adjustment by N using POP/PUSH of a register pair whose
+   instructions are PAIR_LEN bytes each, plus INC/DEC SP for the rest.  */
+int
+ez80_sp_adjust_length (rtx n, int pair_len)
+{
+  HOST_WIDE_INT v = INTVAL (n);
+  if (v < 0)
+    v = -v;
+  return (v / 3) * pair_len + v % 3;
 }
 
 const char *
@@ -645,6 +876,14 @@ ez80_output_addpsi (rtx_insn *, rtx *ops)
       return "ld\thl, %2\n\tadd\thl, %1";
     case 6:
       return "push\tde\n\tld\tde, %2\n\tadd\thl, de\n\tpop\tde";
+    case 7:
+      /* IY = IX/IY + any constant, without touching HL (frame addresses
+	 beyond the 8-bit displacement range while HL is live).  */
+      return "lea\tiy, %1 + 0\n\tpush\tde\n\tld\tde, %2\n\tadd\tiy, de\n\tpop\tde";
+    case 8:
+      if (REGNO (ops[0]) == EZ80_DE)
+	return "lea\tde, %1 + 0\n\tpush\thl\n\tld\thl, %2\n\tadd\thl, de\n\tex\tde, hl\n\tpop\thl";
+      return "lea\tbc, %1 + 0\n\tpush\thl\n\tld\thl, %2\n\tadd\thl, bc\n\tpush\thl\n\tpop\tbc\n\tpop\thl";
     default:
       gcc_unreachable ();
     }
@@ -713,12 +952,211 @@ ez80_load_abc (rtx x)
   emit_move_insn (a, simplify_gen_subreg (QImode, x, SImode, 3));
 }
 
-/* Store A:UBC into SImode register DEST.  */
+/* Store A:UBC into SImode or SFmode register DEST.  */
 void
 ez80_store_abc (rtx dest)
 {
   emit_insn (gen_ez80_abc_to_hl ());
-  emit_move_insn (dest, gen_rtx_REG (SImode, EZ80_HL));
+  emit_move_insn (dest, gen_rtx_REG (GET_MODE (dest), EZ80_HL));
+}
+
+/* Load an SFmode value into A:UBC.  */
+void
+ez80_load_abc_sf (rtx x)
+{
+  if (CONST_DOUBLE_P (x))
+    {
+      x = gen_int_mode (ez80_const_bits (x, SFmode), SImode);
+      ez80_load_abc (x);
+      return;
+    }
+  x = force_reg (SFmode, x);
+  ez80_load_abc (gen_lowpart (SImode, x));
+}
+
+/* Expand OP0 = OP1 <op> OP2 for a 64-bit helper that takes OP1 in
+   BC:UDE:UHL and OP2 on the stack: push OP2, call, pop.  HELPER is the
+   call insn (already generated, not yet emitted).  */
+void
+ez80_expand_stack_binop (rtx helper, machine_mode mode, rtx *ops)
+{
+  rtx hl = gen_rtx_REG (mode, EZ80_HL);
+  emit_move_insn (hl, ops[2]);
+  emit_insn (mode == DImode ? gen_pushdi1 (hl) : gen_pushdf1 (hl));
+  emit_move_insn (hl, ops[1]);
+  emit_insn (helper);
+  emit_insn (gen_ez80_pop_iy (GEN_INT (9)));
+  emit_move_insn (ops[0], hl);
+}
+
+/* Expand a 64-bit shift: the count is pushed as a 3-byte argument.  */
+void
+ez80_expand_ll_shift (rtx helper, rtx *ops)
+{
+  rtx hl = gen_rtx_REG (DImode, EZ80_HL);
+  rtx cnt = gen_rtx_REG (QImode, EZ80_BC);
+  emit_move_insn (cnt, ops[2]);
+  emit_insn (gen_pushqi1 (cnt));
+  emit_move_insn (hl, ops[1]);
+  emit_insn (helper);
+  emit_insn (gen_ez80_pop_iy (GEN_INT (3)));
+  emit_move_insn (ops[0], hl);
+}
+
+/* Expand OP0 = HELPER (OP1) where both live in the fixed registers of
+   modes MODE0 and MODE1 at HL (unary helpers and conversions).  */
+void
+ez80_expand_hl_unop (rtx helper, machine_mode mode0, machine_mode mode1,
+		     rtx *ops)
+{
+  emit_move_insn (gen_rtx_REG (mode1, EZ80_HL), ops[1]);
+  emit_insn (helper);
+  emit_move_insn (ops[0], gen_rtx_REG (mode0, EZ80_HL));
+}
+
+/* Map a floating-point comparison the way ez80-clang does: NaNs are not
+   considered, so each unordered variant behaves like its ordered
+   counterpart.  ORDERED and UNORDERED are handled by the caller.  */
+static enum rtx_code
+ez80_float_code (enum rtx_code code)
+{
+  switch (code)
+    {
+    case UNLT: return LT;
+    case UNLE: return LE;
+    case UNGT: return GT;
+    case UNGE: return GE;
+    case UNEQ: return EQ;
+    case LTGT: return NE;
+    default: return code;
+    }
+}
+
+/* Expand a compare-and-branch for MODE in DI, DF, PDI, SF.
+   OPS are the cbranch operands.  */
+void
+ez80_expand_cbranch_wide (machine_mode mode, rtx *ops)
+{
+  enum rtx_code code = GET_CODE (ops[0]);
+  rtx a = ops[1], b = ops[2];
+  rtx label = gen_rtx_LABEL_REF (VOIDmode, ops[3]);
+  bool fp = SCALAR_FLOAT_MODE_P (mode);
+
+  if (fp)
+    {
+      if (code == ORDERED)
+	{
+	  emit_jump_insn (gen_jump (ops[3]));
+	  emit_barrier ();
+	  return;
+	}
+      if (code == UNORDERED)
+	{
+	  /* Never taken; the caller still wants an insn.  */
+	  emit_insn (gen_rtx_USE (VOIDmode, const0_rtx));
+	  return;
+	}
+      code = ez80_float_code (code);
+    }
+
+  if (code == GT || code == LE || code == GTU || code == LEU)
+    {
+      std::swap (a, b);
+      code = swap_condition (code);
+    }
+
+  rtx cmp_b;
+  if (!fp && (code == EQ || code == NE) && b == CONST0_RTX (mode)
+      && (mode == DImode || mode == PDImode))
+    cmp_b = const0_rtx;
+  else if (mode == DImode || mode == DFmode)
+    {
+      rtx hl = gen_rtx_REG (mode, EZ80_HL);
+      emit_move_insn (hl, b);
+      emit_insn (mode == DImode ? gen_pushdi1 (hl) : gen_pushdf1 (hl));
+      cmp_b = gen_rtx_MEM (mode, stack_pointer_rtx);
+    }
+  else if (mode == PDImode)
+    {
+      cmp_b = gen_rtx_REG (PDImode, EZ80_BC);
+      emit_move_insn (cmp_b, b);
+    }
+  else
+    {
+      gcc_assert (mode == SFmode);
+      ez80_load_abc_sf (b);
+      cmp_b = gen_rtx_UNSPEC (SFmode,
+			      gen_rtvec (2, gen_rtx_REG (PSImode, EZ80_BC),
+					 gen_rtx_REG (QImode, EZ80_A)),
+			      UNSPEC_ABC);
+    }
+
+  emit_move_insn (gen_rtx_REG (mode, EZ80_HL), a);
+  rtx cmp = gen_rtx_fmt_ee (code, VOIDmode, gen_rtx_REG (mode, EZ80_HL),
+			    cmp_b);
+  rtx jump = gen_rtx_SET (pc_rtx,
+			  gen_rtx_IF_THEN_ELSE (VOIDmode, cmp, label, pc_rtx));
+  if (MEM_P (cmp_b))
+    {
+      /* The pushed operand is popped (into HL) between the compare and
+	 the branch.  */
+      rtx pop = gen_rtx_SET (stack_pointer_rtx,
+			     plus_constant (Pmode, stack_pointer_rtx, 9));
+      rtx clob = gen_rtx_CLOBBER (VOIDmode, gen_rtx_REG (PSImode, EZ80_HL));
+      jump = gen_rtx_PARALLEL (VOIDmode, gen_rtvec (3, jump, pop, clob));
+    }
+  emit_jump_insn (jump);
+}
+
+/* Output the compare-and-branch built by ez80_expand_cbranch_wide.
+   CMP is the comparison, B the second operand (a stack MEM, const0_rtx,
+   or NULL when it is in fixed registers), LABEL the target.  */
+const char *
+ez80_output_cbranch_wide (rtx_insn *insn, rtx cmp, rtx b, rtx label,
+			  machine_mode mode)
+{
+  enum rtx_code code = GET_CODE (cmp);
+  bool zero = b == const0_rtx;
+  bool sgn = (code == LT || code == GE);
+  bool fp = SCALAR_FLOAT_MODE_P (mode);
+  const char *helper;
+
+  if (mode == SFmode)
+    helper = "__fcmp";
+  else if (mode == DFmode)
+    helper = "__dcmp";
+  else if (mode == DImode)
+    helper = zero ? "__llcmpzero" : sgn ? "__llcmps" : "__llcmpu";
+  else
+    helper = zero ? "__i48cmpzero" : sgn ? "__i48cmps" : "__i48cmpu";
+
+  rtx p[2];
+  p[0] = NULL_RTX;
+  p[1] = label;
+  char call[32];
+  snprintf (call, sizeof call, "call\t%s", helper);
+  output_asm_insn (call, p);
+  if (b && MEM_P (b))
+    output_asm_insn ("pop\thl\n\tpop\thl\n\tpop\thl", p);
+  if (sgn && !fp)
+    output_asm_insn ("call\tpe, __setflag", p);
+
+  const char *cc;
+  switch (code)
+    {
+    case EQ:  cc = "z"; break;
+    case NE:  cc = "nz"; break;
+    case LTU: cc = "c"; break;
+    case GEU: cc = "nc"; break;
+    case LT:  cc = "m"; break;
+    case GE:  cc = "p"; break;
+    default:  gcc_unreachable ();
+    }
+  char buf[32];
+  bool jr = get_attr_length (insn) <= 12 && !sgn;
+  snprintf (buf, sizeof buf, "%s\t%s, %%l1", jr ? "jr" : "jp", cc);
+  output_asm_insn (buf, p);
+  return "";
 }
 
 const char *
@@ -813,6 +1251,110 @@ ez80_output_cbranch (rtx_insn *insn, rtx *ops, machine_mode mode)
     }
 }
 
+/* Output a 16-bit compare-and-branch through A (see *cbranchhi4).  */
+const char *
+ez80_output_cbranchhi (rtx_insn *insn, rtx *ops)
+{
+  enum rtx_code code = GET_CODE (ops[0]);
+  bool zero = CONST_INT_P (ops[2]) && (INTVAL (ops[2]) & 0xffff) == 0;
+  bool short_ok = get_attr_length (insn) == 12;
+
+  if (code == EQ || code == NE)
+    {
+      if (zero)
+	{
+	  output_asm_insn ("ld\ta, %H1\n\tor\ta, %L1", ops);
+	  return ez80_branch_template (code == EQ ? "z" : "nz", short_ok);
+	}
+      output_asm_insn ("ld\ta, %L1\n\tcp\ta, %L2", ops);
+      if (code == NE)
+	{
+	  output_asm_insn (ez80_branch_template ("nz", short_ok), ops);
+	  output_asm_insn ("ld\ta, %H1\n\tcp\ta, %H2", ops);
+	  return ez80_branch_template ("nz", short_ok);
+	}
+      /* Skip LD A,H1 (1), CP A,H2 (1 or 2) and the branch (2 or 4).  */
+      int skip = 2 + 1 + (REG_P (ops[2]) ? 1 : 2) + (short_ok ? 2 : 4);
+      char buf[32];
+      snprintf (buf, sizeof buf, "jr\tnz, $+%d", skip);
+      output_asm_insn (buf, ops);
+      output_asm_insn ("ld\ta, %H1\n\tcp\ta, %H2", ops);
+      return ez80_branch_template ("z", short_ok);
+    }
+
+  bool sgn = (code == LT || code == GE);
+  if (zero && sgn)
+    {
+      output_asm_insn ("bit\t7, %H1", ops);
+      return ez80_branch_template (code == LT ? "nz" : "z", short_ok);
+    }
+  output_asm_insn ("ld\ta, %L1\n\tsub\ta, %L2\n\tld\ta, %H1\n\tsbc\ta, %H2",
+		   ops);
+  switch (code)
+    {
+    case LTU: return ez80_branch_template ("c", short_ok);
+    case GEU: return ez80_branch_template ("nc", short_ok);
+    case LT:
+      output_asm_insn ("call\tpe, __setflag", ops);
+      return ez80_branch_template ("m", false);
+    case GE:
+      output_asm_insn ("call\tpe, __setflag", ops);
+      return ez80_branch_template ("p", false);
+    default:
+      gcc_unreachable ();
+    }
+}
+
+/* Output OPS[0] = OPS[1] CODE OPS[2] for HImode AND/IOR/XOR, a byte at a
+   time through A.  OPS[0] and OPS[1] are the same register.  */
+const char *
+ez80_output_logichi (rtx *ops, enum rtx_code code)
+{
+  const char *op = code == AND ? "and" : code == IOR ? "or" : "xor";
+  for (int hi = 0; hi < 2; hi++)
+    {
+      char buf[64];
+      char b = hi ? 'H' : 'L';
+      if (CONST_INT_P (ops[2]))
+	{
+	  int v = (INTVAL (ops[2]) >> (hi * 8)) & 0xff;
+	  if ((code == AND && v == 0xff) || (code != AND && v == 0))
+	    continue;
+	  if ((code == AND && v == 0) || (code == IOR && v == 0xff))
+	    {
+	      snprintf (buf, sizeof buf, "ld\t%%%c0, %d", b, v);
+	      output_asm_insn (buf, ops);
+	      continue;
+	    }
+	}
+      snprintf (buf, sizeof buf, "ld\ta, %%%c1\n\t%s\ta, %%%c2\n\tld\t%%%c0, a",
+		b, op, b, b);
+      output_asm_insn (buf, ops);
+    }
+  return "";
+}
+
+/* Whether a HImode left shift by COUNT is inlined: 1..3 or 8..10.  */
+bool
+ez80_hi_shl_inline_p (rtx count)
+{
+  if (!CONST_INT_P (count))
+    return false;
+  HOST_WIDE_INT n = INTVAL (count);
+  return (n >= 1 && n <= 3) || (n >= 8 && n <= 10);
+}
+
+/* Whether a HImode right shift (CODE) by COUNT is inlined: by 1, or a
+   logical shift by 8.  */
+bool
+ez80_hi_inline_shift_p (enum rtx_code code, rtx count)
+{
+  if (!CONST_INT_P (count))
+    return false;
+  HOST_WIDE_INT n = INTVAL (count);
+  return n == 1 || (n == 8 && code == LSHIFTRT);
+}
+
 const char *
 ez80_output_jump (rtx_insn *insn, rtx)
 {
@@ -861,7 +1403,12 @@ ez80_expand_cbranch (machine_mode mode, rtx *ops)
     }
 
   a = force_reg (mode, a);
-  if (mode == PSImode)
+  if (mode == HImode)
+    {
+      if (!CONST_INT_P (b))
+	b = force_reg (mode, b);
+    }
+  else if (mode == PSImode)
     {
       if (!(CONST_INT_P (b) && INTVAL (b) == 0))
 	b = force_reg (mode, b);
@@ -872,9 +1419,381 @@ ez80_expand_cbranch (machine_mode mode, rtx *ops)
 
   rtx cmp = gen_rtx_fmt_ee (code, VOIDmode, a, b);
   rtx label = gen_rtx_LABEL_REF (VOIDmode, ops[3]);
-  emit_jump_insn (gen_rtx_SET (pc_rtx,
-			       gen_rtx_IF_THEN_ELSE (VOIDmode, cmp, label,
-						     pc_rtx)));
+  rtx jump = gen_rtx_SET (pc_rtx,
+			  gen_rtx_IF_THEN_ELSE (VOIDmode, cmp, label, pc_rtx));
+  if (mode == HImode)
+    jump = gen_rtx_PARALLEL (VOIDmode, gen_rtvec (2, jump,
+	     gen_rtx_CLOBBER (VOIDmode, gen_rtx_REG (QImode, EZ80_A))));
+  emit_jump_insn (jump);
+}
+
+/* OPS[0] = (OPS[2] <OPS[1]> OPS[3]) as 0/1, by branching.  */
+void
+ez80_expand_cstore (machine_mode mode, rtx *ops)
+{
+  enum rtx_code code = GET_CODE (ops[1]);
+  rtx a = ops[2], b = ops[3];
+  if (code == GTU || code == LEU)
+    {
+      std::swap (a, b);
+      code = swap_condition (code);
+    }
+  if ((code == LTU || code == GEU) && GET_MODE (ops[0]) == PSImode
+      && !CONSTANT_P (a))
+    {
+      a = force_reg (mode, a);
+      if (mode == PSImode || !CONST_INT_P (b))
+	b = force_reg (mode, b);
+      rtx t = gen_reg_rtx (PSImode);
+      if (mode == PSImode)
+	emit_insn (code == LTU ? gen_ez80_sltupsi (t, a, b)
+			       : gen_ez80_sgeupsi (t, a, b));
+      else
+	emit_insn (code == LTU ? gen_ez80_sltuhi (t, a, b)
+			       : gen_ez80_sgeuhi (t, a, b));
+      emit_move_insn (ops[0], t);
+      return;
+    }
+
+  rtx t = gen_reg_rtx (GET_MODE (ops[0]));
+  rtx_code_label *done = gen_label_rtx ();
+  rtx bops[4] = { ops[1], ops[2], ops[3], done };
+  emit_move_insn (t, const1_rtx);
+  ez80_expand_cbranch (mode, bops);
+  rtx_insn *jump = get_last_insn ();
+  JUMP_LABEL (jump) = done;
+  LABEL_NUSES (done)++;
+  emit_move_insn (t, const0_rtx);
+  emit_label (done);
+  emit_move_insn (ops[0], t);
+}
+
+/* Far frame accesses.  An operand (ix+d) with d outside -128..127 is
+   handled by moving IX by K before the insn and back after it, so the
+   insn itself sees (ix+d-K).  DE is preserved; flags are not live across
+   insns in this port.  */
+static HOST_WIDE_INT ez80_ix_shift;
+
+static bool
+ez80_far_ix_mem_p (rtx op, HOST_WIDE_INT *d)
+{
+  if (!MEM_P (op))
+    return false;
+  rtx x = XEXP (op, 0);
+  if (GET_CODE (x) != PLUS || !REG_P (XEXP (x, 0))
+      || REGNO (XEXP (x, 0)) != EZ80_IX || !CONST_INT_P (XEXP (x, 1)))
+    return false;
+  *d = INTVAL (XEXP (x, 1));
+  return !(*d >= -128
+	   && *d + ez80_last_byte_offset (GET_MODE (op)) <= 127);
+}
+
+static void
+ez80_output_ix_add (FILE *f, HOST_WIDE_INT k)
+{
+  /* Same choice for K and -K, so ez80_far_ix_length can predict it.  */
+  if (k >= -127 && k <= 127)
+    fprintf (f, "\tlea\tix, ix %c %d\n", k < 0 ? '-' : '+',
+	     (int) (k < 0 ? -k : k));
+  else
+    fprintf (f, "\tpush\tde\n\tld\tde, %d\n\tadd\tix, de\n\tpop\tde\n",
+	     (int) k);
+}
+
+/* Extra bytes ez80_final_prescan_insn and the postscan hook emit around
+   INSN (ADJUST_INSN_LENGTH), so branch shortening sees them.  */
+int
+ez80_far_ix_length (rtx_insn *insn)
+{
+  if (!INSN_P (insn))
+    return 0;
+  subrtx_iterator::array_type array;
+  FOR_EACH_SUBRTX (iter, array, PATTERN (insn), ALL)
+    {
+      HOST_WIDE_INT d;
+      if (ez80_far_ix_mem_p (const_cast<rtx> (*iter), &d))
+	{
+	  HOST_WIDE_INT k = d + 128;
+	  /* lea ix,ix+k (3 bytes) or push de/ld de,k/add ix,de/pop de (8),
+	     before and after.  */
+	  return (k >= -127 && k <= 127) ? 6 : 16;
+	}
+    }
+  return 0;
+}
+
+void
+ez80_final_prescan_insn (rtx_insn *insn, rtx *ops, int nops)
+{
+  ez80_ix_shift = 0;
+  HOST_WIDE_INT k = 0;
+  bool found = false;
+  for (int i = 0; i < nops; i++)
+    {
+      HOST_WIDE_INT d;
+      if (!ez80_far_ix_mem_p (ops[i], &d))
+	continue;
+      if (!found)
+	{
+	  /* Land the access at the low end of the window, so the bytes
+	     of a wide value and any second far operand fit too.  */
+	  k = d + 128;
+	  found = true;
+	}
+      HOST_WIDE_INT nd = d - k;
+      gcc_assert (nd >= -128
+		  && nd + ez80_last_byte_offset (GET_MODE (ops[i])) <= 127);
+      ops[i] = replace_equiv_address_nv (ops[i],
+					 plus_constant (Pmode,
+							gen_rtx_REG (Pmode,
+								     EZ80_IX),
+							nd));
+    }
+  if (!found)
+    return;
+  gcc_assert (!JUMP_P (insn) && !CALL_P (insn));
+  ez80_output_ix_add (asm_out_file, k);
+  ez80_ix_shift = k;
+}
+
+static void
+ez80_asm_final_postscan_insn (FILE *f, rtx_insn *, rtx *, int)
+{
+  if (ez80_ix_shift)
+    {
+      ez80_output_ix_add (f, -ez80_ix_shift);
+      ez80_ix_shift = 0;
+    }
+}
+
+/* CEdev keeps the floating-point environment in an ordinary global,
+   __fe_cur_env, which <fenv.h> reads and writes inline and the libm
+   routines update.  GCC assumes math builtins write nothing but errno, so
+   treat __fe_cur_env as possibly being errno: then any errno-writing math
+   call is also assumed to clobber it.  */
+static bool
+ez80_ref_may_alias_errno (ao_ref *ref)
+{
+  tree base = ao_ref_base (ref);
+  if (DECL_P (base) && DECL_NAME (base)
+      && strcmp (IDENTIFIER_POINTER (DECL_NAME (base)), "__fe_cur_env") == 0)
+    return true;
+  return default_ref_may_alias_errno (ref);
+}
+
+/* Aggregates wider than one 3-byte word get BLKmode, so they stay in
+   memory.  In a multi-word pseudo GCC would insert/extract fields word by
+   word, and with 3-byte words the last "word" of a 4- or 8-byte value runs
+   past its end (a union { uint64_t; uint16_t[4]; } stored its third word
+   over the caller's saved IX).  */
+static bool
+ez80_member_type_forces_blk (const_tree field, machine_mode)
+{
+  const_tree t = TREE_CODE (field) == FIELD_DECL ? DECL_CONTEXT (field)
+						 : field;
+  tree size = TYPE_SIZE_UNIT (t);
+  return size && (!tree_fits_uhwi_p (size)
+		  || tree_to_uhwi (size) > UNITS_PER_WORD);
+}
+
+/* __attribute__((tiflags)): a TI-OS routine that expects IY to point at
+   the OS flags (0xD00080).  ez80-clang loads IY before such calls.  */
+TARGET_GNU_ATTRIBUTES (ez80_attribute_table,
+{
+  /* name, min, max, decl_req, type_req, fn_type_req, affects_type_identity,
+     handler, exclude */
+  { "tiflags", 0, 0, false, true, true, false, NULL, NULL },
+});
+
+#define EZ80_TI_FLAGS 0xD00080
+
+static bool
+ez80_tiflags_type_p (const_tree fntype)
+{
+  return fntype && lookup_attribute ("tiflags", TYPE_ATTRIBUTES (fntype));
+}
+
+/* TI-OS routines preserve IY (it must keep pointing at the flags), so
+   calls to tiflags functions use an ABI where IY survives the call and
+   one IY load serves several OS calls, as with ez80-clang.  */
+#define EZ80_ABI_TIFLAGS 1
+
+static const predefined_function_abi &
+ez80_tiflags_abi (void)
+{
+  predefined_function_abi &abi = function_abis[EZ80_ABI_TIFLAGS];
+  if (!abi.initialized_p ())
+    {
+      HARD_REG_SET clobbers = default_function_abi.full_reg_clobbers ();
+      CLEAR_HARD_REG_BIT (clobbers, EZ80_IY);
+      abi.initialize (EZ80_ABI_TIFLAGS, clobbers);
+    }
+  return abi;
+}
+
+static const predefined_function_abi &
+ez80_fntype_abi (const_tree fntype)
+{
+  return ez80_tiflags_type_p (fntype) ? ez80_tiflags_abi ()
+				      : default_function_abi;
+}
+
+static const predefined_function_abi &
+ez80_insn_callee_abi (const rtx_insn *insn)
+{
+  rtx call = get_call_rtx_from (insn);
+  if (call && MEM_P (XEXP (call, 0)))
+    {
+      rtx addr = XEXP (XEXP (call, 0), 0);
+      if (GET_CODE (addr) == SYMBOL_REF && SYMBOL_REF_DECL (addr)
+	  && TREE_CODE (SYMBOL_REF_DECL (addr)) == FUNCTION_DECL
+	  && ez80_tiflags_type_p (TREE_TYPE (SYMBOL_REF_DECL (addr))))
+	return ez80_tiflags_abi ();
+    }
+  return default_function_abi;
+}
+
+/* Expand a call (RETVAL null for a void call) to MEM with NARGS.  */
+void
+ez80_expand_call (rtx retval, rtx mem, rtx nargs)
+{
+  rtx addr = XEXP (mem, 0);
+  bool tiflags = false;
+  if (GET_CODE (addr) == SYMBOL_REF)
+    {
+      tree decl = SYMBOL_REF_DECL (addr);
+      tiflags = decl && TREE_CODE (decl) == FUNCTION_DECL
+		&& ez80_tiflags_type_p (TREE_TYPE (decl));
+    }
+  else
+    mem = gen_rtx_MEM (QImode, force_reg (PSImode, addr));
+
+  rtx iy = gen_rtx_REG (PSImode, EZ80_IY);
+  if (tiflags)
+    emit_move_insn (iy, gen_int_mode (EZ80_TI_FLAGS, PSImode));
+  rtx call = gen_rtx_CALL (VOIDmode, mem, nargs);
+  if (retval)
+    call = gen_rtx_SET (retval, call);
+  rtx_insn *insn = emit_call_insn (call);
+  if (tiflags)
+    use_reg (&CALL_INSN_FUNCTION_USAGE (insn), iy);
+}
+
+/* C23 _BitInt: little-endian 32-bit limbs, bits above N unspecified.
+   Multiplication and division of large _BitInts call __mulbitint3 /
+   __divmodbitint4 (runtime/).  */
+static bool
+ez80_c_bitint_type_info (int, struct bitint_info *info)
+{
+  /* The lowering needs limbs at least half as wide as the widest normal
+     integer (64-bit long long), so 32-bit limbs; ez80-clang has no
+     _BitInt on this target, so there is no layout to match.  */
+  info->limb_mode = SImode;
+  info->abi_limb_mode = SImode;
+  info->big_endian = false;
+  info->extended = bitint_ext_undef;
+  return true;
+}
+
+/* Target builtins: ez80-clang's __builtin_bitreverse{8,16,24,32,48,64}.  */
+enum ez80_builtin
+{
+  EZ80_BUILTIN_BITREV8,
+  EZ80_BUILTIN_BITREV16,
+  EZ80_BUILTIN_BITREV24,
+  EZ80_BUILTIN_BITREV32,
+  EZ80_BUILTIN_BITREV48,
+  EZ80_BUILTIN_BITREV64,
+  EZ80_BUILTIN_MAX
+};
+
+static tree ez80_builtin_decls[EZ80_BUILTIN_MAX];
+
+static void
+ez80_init_builtins (void)
+{
+  static const char *const names[EZ80_BUILTIN_MAX] = {
+    "__builtin_bitreverse8", "__builtin_bitreverse16",
+    "__builtin_bitreverse24", "__builtin_bitreverse32",
+    "__builtin_bitreverse48", "__builtin_bitreverse64"
+  };
+  tree types[EZ80_BUILTIN_MAX] = {
+    unsigned_char_type_node, short_unsigned_type_node, unsigned_type_node,
+    long_unsigned_type_node, build_nonstandard_integer_type (48, 1),
+    long_long_unsigned_type_node
+  };
+  for (int i = 0; i < EZ80_BUILTIN_MAX; i++)
+    {
+      tree fntype = build_function_type_list (types[i], types[i], NULL_TREE);
+      tree decl = add_builtin_function (names[i], fntype, i, BUILT_IN_MD,
+					NULL, NULL_TREE);
+      TREE_READONLY (decl) = 1;
+      TREE_NOTHROW (decl) = 1;
+      ez80_builtin_decls[i] = decl;
+    }
+}
+
+static tree
+ez80_builtin_decl (unsigned code, bool)
+{
+  return code < EZ80_BUILTIN_MAX ? ez80_builtin_decls[code] : error_mark_node;
+}
+
+static rtx
+ez80_expand_builtin (tree exp, rtx target, rtx, machine_mode, int)
+{
+  tree fndecl = TREE_OPERAND (CALL_EXPR_FN (exp), 0);
+  unsigned code = DECL_MD_FUNCTION_CODE (fndecl);
+  machine_mode mode = TYPE_MODE (TREE_TYPE (TREE_TYPE (fndecl)));
+  rtx arg = expand_normal (CALL_EXPR_ARG (exp, 0));
+  if (GET_MODE (arg) != mode && GET_MODE (arg) != VOIDmode)
+    arg = convert_to_mode (mode, arg, 1);
+  if (!target || GET_MODE (target) != mode || !REG_P (target))
+    target = gen_reg_rtx (mode);
+
+  int regno = code == EZ80_BUILTIN_BITREV8 ? EZ80_A : EZ80_HL;
+  rtx reg = gen_rtx_REG (mode, regno);
+  emit_move_insn (reg, arg);
+  switch (code)
+    {
+    case EZ80_BUILTIN_BITREV8: emit_insn (gen_ez80_bitrevqi ()); break;
+    case EZ80_BUILTIN_BITREV16: emit_insn (gen_ez80_bitrevhi ()); break;
+    case EZ80_BUILTIN_BITREV24: emit_insn (gen_ez80_bitrevpsi ()); break;
+    case EZ80_BUILTIN_BITREV32: emit_insn (gen_ez80_bitrevsi ()); break;
+    case EZ80_BUILTIN_BITREV48: emit_insn (gen_ez80_bitrevpdi ()); break;
+    case EZ80_BUILTIN_BITREV64: emit_insn (gen_ez80_bitrevdi ()); break;
+    default: gcc_unreachable ();
+    }
+  emit_move_insn (target, reg);
+  return target;
+}
+
+/* Emit a 3-byte .init_array/.fini_array entry, named like ez80-clang does
+   (".init_array.N"), with no alignment padding between entries.  */
+static void
+ez80_ctor_dtor_entry (rtx symbol, int priority, const char *base,
+		      const char *type)
+{
+  char name[32];
+  if (priority != DEFAULT_INIT_PRIORITY)
+    snprintf (name, sizeof name, "%s.%d", base, priority);
+  else
+    snprintf (name, sizeof name, "%s", base);
+  fprintf (asm_out_file, "\t.section\t%s,\"aw\",@%s\n", name, type);
+  in_section = NULL;
+  assemble_integer (symbol, 3, BITS_PER_UNIT, 1);
+}
+
+static void
+ez80_asm_constructor (rtx symbol, int priority)
+{
+  ez80_ctor_dtor_entry (symbol, priority, ".init_array", "init_array");
+}
+
+static void
+ez80_asm_destructor (rtx symbol, int priority)
+{
+  ez80_ctor_dtor_entry (symbol, priority, ".fini_array", "fini_array");
 }
 
 static bool
@@ -885,6 +1804,38 @@ ez80_assemble_integer (rtx x, unsigned int size, int aligned_p)
       fputs ("\td24\t", asm_out_file);
       output_addr_const (asm_out_file, x);
       fputc ('\n', asm_out_file);
+      return true;
+    }
+  /* Wider than a word: varasm would split into 3-byte subregs, which
+     fails for sizes that are not multiples of 3.  Emit integer constants
+     ourselves as little-endian d24 chunks followed by single bytes.  */
+  if (size > 3 && CONST_SCALAR_INT_P (x))
+    {
+      wide_int w = wi::shwi (0, size * BITS_PER_UNIT);
+      if (CONST_INT_P (x))
+	w = wi::shwi (INTVAL (x), size * BITS_PER_UNIT);
+      else
+	w = wide_int::from (rtx_mode_t (x, int_mode_for_size
+					   (size * BITS_PER_UNIT, 0).require ()),
+			    size * BITS_PER_UNIT, SIGNED);
+      unsigned int i = 0;
+      for (; i + 3 <= size; i += 3)
+	fprintf (asm_out_file, "\td24\t%lu\n",
+		 (unsigned long) wi::extract_uhwi (w, i * 8, 24));
+      for (; i < size; i++)
+	fprintf (asm_out_file, "\tdb\t%lu\n",
+		 (unsigned long) wi::extract_uhwi (w, i * 8, 8));
+      return true;
+    }
+  /* Symbolic value in a wider object (e.g. (long)&sym): low 3 bytes hold
+     the address, the rest are zero.  */
+  if (size > 3 && size <= 8)
+    {
+      fputs ("\td24\t", asm_out_file);
+      output_addr_const (asm_out_file, x);
+      fputc ('\n', asm_out_file);
+      for (unsigned int i = 3; i < size; i++)
+	fputs ("\tdb\t0\n", asm_out_file);
       return true;
     }
   return default_assemble_integer (x, size, aligned_p);
@@ -1013,12 +1964,37 @@ ez80_c_mode_for_floating_type (enum tree_index ti)
 
 /* ---------------------------------------------------------------------- */
 
+
+/* Implement TARGET_CANNOT_SUBSTITUTE_MEM_EQUIV_P.  Only IY can serve as a
+   pointer base for multi-byte accesses (IX is the frame pointer), so
+   substituting a pointer-based memory equivalence into a move whose other
+   operand is also pointer-based memory needs IY twice at once and LRA
+   cannot recover.  Allow only absolute and frame-relative equivalences.  */
+static bool
+ez80_cannot_substitute_mem_equiv_p (rtx mem)
+{
+  rtx addr = XEXP (mem, 0);
+  if (GET_CODE (addr) == PLUS && CONST_INT_P (XEXP (addr, 1)))
+    addr = XEXP (addr, 0);
+  if (CONSTANT_P (addr))
+    return false;
+  if (REG_P (addr)
+      && (REGNO (addr) == FRAME_POINTER_REGNUM
+	  || REGNO (addr) == ARG_POINTER_REGNUM
+	  || REGNO (addr) == HARD_FRAME_POINTER_REGNUM
+	  || REGNO (addr) == STACK_POINTER_REGNUM))
+    return false;
+  return true;
+}
+
 #undef  TARGET_C_MODE_FOR_FLOATING_TYPE
 #define TARGET_C_MODE_FOR_FLOATING_TYPE ez80_c_mode_for_floating_type
 #undef  TARGET_HARD_REGNO_NREGS
 #define TARGET_HARD_REGNO_NREGS ez80_hard_regno_nregs
 #undef  TARGET_HARD_REGNO_MODE_OK
 #define TARGET_HARD_REGNO_MODE_OK ez80_hard_regno_mode_ok
+#undef  TARGET_SCALAR_MODE_SUPPORTED_P
+#define TARGET_SCALAR_MODE_SUPPORTED_P ez80_scalar_mode_supported_p
 #undef  TARGET_MODES_TIEABLE_P
 #define TARGET_MODES_TIEABLE_P ez80_modes_tieable_p
 #undef  TARGET_CLASS_LIKELY_SPILLED_P
@@ -1042,6 +2018,8 @@ ez80_c_mode_for_floating_type (enum tree_index ti)
 #define TARGET_LIBCALL_VALUE ez80_libcall_value
 #undef  TARGET_FUNCTION_VALUE_REGNO_P
 #define TARGET_FUNCTION_VALUE_REGNO_P ez80_function_value_regno_p
+#undef  TARGET_GIMPLIFY_VA_ARG_EXPR
+#define TARGET_GIMPLIFY_VA_ARG_EXPR ez80_gimplify_va_arg_expr
 #undef  TARGET_RETURN_IN_MEMORY
 #define TARGET_RETURN_IN_MEMORY ez80_return_in_memory
 #undef  TARGET_FRAME_POINTER_REQUIRED
@@ -1054,6 +2032,34 @@ ez80_c_mode_for_floating_type (enum tree_index ti)
 #define TARGET_PRINT_OPERAND ez80_print_operand
 #undef  TARGET_PRINT_OPERAND_ADDRESS
 #define TARGET_PRINT_OPERAND_ADDRESS ez80_print_operand_address
+/* CEdev's crt0 runs .init_array/.fini_array, not .ctors/.dtors.  */
+#undef  TARGET_ASM_CONSTRUCTOR
+#define TARGET_ASM_CONSTRUCTOR ez80_asm_constructor
+#undef  TARGET_ASM_DESTRUCTOR
+#define TARGET_ASM_DESTRUCTOR ez80_asm_destructor
+#undef  TARGET_ASM_FINAL_POSTSCAN_INSN
+#define TARGET_ASM_FINAL_POSTSCAN_INSN ez80_asm_final_postscan_insn
+#undef  TARGET_CANNOT_SUBSTITUTE_MEM_EQUIV_P
+#define TARGET_CANNOT_SUBSTITUTE_MEM_EQUIV_P ez80_cannot_substitute_mem_equiv_p
+
+#undef  TARGET_REF_MAY_ALIAS_ERRNO
+#define TARGET_REF_MAY_ALIAS_ERRNO ez80_ref_may_alias_errno
+#undef  TARGET_MEMBER_TYPE_FORCES_BLK
+#define TARGET_MEMBER_TYPE_FORCES_BLK ez80_member_type_forces_blk
+#undef  TARGET_ATTRIBUTE_TABLE
+#define TARGET_ATTRIBUTE_TABLE ez80_attribute_table
+#undef  TARGET_FNTYPE_ABI
+#define TARGET_FNTYPE_ABI ez80_fntype_abi
+#undef  TARGET_INSN_CALLEE_ABI
+#define TARGET_INSN_CALLEE_ABI ez80_insn_callee_abi
+#undef  TARGET_C_BITINT_TYPE_INFO
+#define TARGET_C_BITINT_TYPE_INFO ez80_c_bitint_type_info
+#undef  TARGET_INIT_BUILTINS
+#define TARGET_INIT_BUILTINS ez80_init_builtins
+#undef  TARGET_BUILTIN_DECL
+#define TARGET_BUILTIN_DECL ez80_builtin_decl
+#undef  TARGET_EXPAND_BUILTIN
+#define TARGET_EXPAND_BUILTIN ez80_expand_builtin
 #undef  TARGET_ASM_INTEGER
 #define TARGET_ASM_INTEGER ez80_assemble_integer
 #undef  TARGET_ASM_BYTE_OP

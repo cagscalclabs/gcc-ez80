@@ -40,28 +40,14 @@
 #define LINK_SPEC ""
 #undef  ASM_SPEC
 #define ASM_SPEC "-march=ez80+full"
+/* Default to GNU C17, like ez80-clang (CEdev code relies on K&R-style
+   "()" declarations, and "bool" not being a keyword).  */
+#undef  CC1_SPEC
+#define CC1_SPEC "%{!std=*:%{!ansi:-std=gnu17}}"
 
-#define TARGET_CPU_CPP_BUILTINS()		\
-  do {						\
-    builtin_define ("__ez80__");		\
-    builtin_define ("__EZ80__");		\
-    builtin_define ("__ADL__");			\
-    builtin_define_std ("ez80");		\
-    /* What CEdev's <stdint.h> expects (as ez80-clang provides).  */	\
-    builtin_define ("__INT24_TYPE__=int");			\
-    builtin_define ("__UINT24_TYPE__=unsigned int");		\
-    builtin_define ("__INT24_MAX__=8388607");			\
-    builtin_define ("__UINT24_MAX__=16777215U");		\
-    builtin_define ("__INT24_C_SUFFIX__=");			\
-    builtin_define ("__UINT24_C_SUFFIX__=U");			\
-    builtin_define ("__INT24_FMTd__=\"d\"");			\
-    builtin_define ("__INT24_FMTi__=\"i\"");			\
-    builtin_define ("__UINT24_FMTu__=\"u\"");		\
-    builtin_define ("__UINT24_FMTx__=\"x\"");		\
-    builtin_define ("__UINT24_FMTX__=\"X\"");		\
-    builtin_define ("__UINT24_FMTo__=\"o\"");		\
-    builtin_define ("__SIZEOF_INT24__=3");			\
-  } while (0)
+/* Predefined macros, including the ez80-clang ones CEdev's headers rely
+   on (see ez80-c.cc).  */
+#define TARGET_CPU_CPP_BUILTINS() ez80_cpu_cpp_builtins (pfile)
 
 /* Storage layout.  */
 #define BITS_BIG_ENDIAN 0
@@ -94,7 +80,7 @@
 #define INT_TYPE_SIZE 24
 #define LONG_TYPE_SIZE 32
 #define LONG_LONG_TYPE_SIZE 64
-#define DEFAULT_SIGNED_CHAR 0
+#define DEFAULT_SIGNED_CHAR 1
 
 #undef  SIZE_TYPE
 #define SIZE_TYPE "unsigned int"
@@ -104,18 +90,33 @@
 #define WCHAR_TYPE "short int"
 #undef  WCHAR_TYPE_SIZE
 #define WCHAR_TYPE_SIZE 16
+/* As ez80-clang: the fast types are no wider than they need to be.  */
+#undef  INT_FAST8_TYPE
+#define INT_FAST8_TYPE "signed char"
+#undef  UINT_FAST8_TYPE
+#define UINT_FAST8_TYPE "unsigned char"
+#undef  INT_FAST16_TYPE
+#define INT_FAST16_TYPE "short int"
+#undef  UINT_FAST16_TYPE
+#define UINT_FAST16_TYPE "short unsigned int"
+#undef  WINT_TYPE
+#define WINT_TYPE "int"
 #undef  INTPTR_TYPE
 #define INTPTR_TYPE "int"
 #undef  UINTPTR_TYPE
 #define UINTPTR_TYPE "unsigned int"
 
 /* Registers.
-   QImode values live in A or in the low byte (C, E, L) of a pair.
-   HImode/PSImode values live in BC, DE, HL or IY.  */
+   QImode values live in A or in the low byte (L, E, C) of a pair.
+   HImode/PSImode values live in HL, DE, BC or IY.
+   Wider values occupy consecutive registers, matching the CEdev ABI:
+     SImode/SFmode   E:UHL         (HL, DE)
+     PDImode         UDE:UHL       (HL, DE)  or  UIY:UBC  (BC, IY)
+     DImode/DFmode   BC:UDE:UHL    (HL, DE, BC)  */
 #define EZ80_A	 0
-#define EZ80_BC	 1
-#define EZ80_HL	 2
-#define EZ80_DE	 3
+#define EZ80_HL	 1
+#define EZ80_DE	 2
+#define EZ80_BC	 3
 #define EZ80_IY	 4
 #define EZ80_IX	 5
 #define EZ80_SP	 6
@@ -124,7 +125,16 @@
 #define FIRST_PSEUDO_REGISTER 9
 
 #define REGISTER_NAMES \
-  { "a", "bc", "hl", "de", "iy", "ix", "sp", "?ap", "?fp" }
+  { "a", "hl", "de", "bc", "iy", "ix", "sp", "?ap", "?fp" }
+
+/* Byte and alternate names, for inline-asm clobber lists ("a", "e", ...).  */
+#define ADDITIONAL_REGISTER_NAMES				\
+  { { "af", EZ80_A }, { "f", EZ80_A },				\
+    { "h", EZ80_HL }, { "l", EZ80_HL }, { "uhl", EZ80_HL },	\
+    { "d", EZ80_DE }, { "e", EZ80_DE }, { "ude", EZ80_DE },	\
+    { "b", EZ80_BC }, { "c", EZ80_BC }, { "ubc", EZ80_BC },	\
+    { "iyh", EZ80_IY }, { "iyl", EZ80_IY },			\
+    { "ixh", EZ80_IX }, { "ixl", EZ80_IX } }
 
 #define FIXED_REGISTERS     { 0, 0, 0, 0, 0, 1, 1, 1, 1 }
 #define CALL_USED_REGISTERS { 1, 1, 1, 1, 1, 0, 1, 1, 1 }
@@ -160,21 +170,23 @@ enum reg_class
     "BCDE_REGS", "HLDE_REGS", "PAIR_REGS", "QI_REGS", "WIDE_REGS", "XY_REGS", \
     "IDX_PTR_REGS", "PTR_REGS", "GENERAL_REGS", "ALL_REGS" }
 
+/* Bit N is hard register N:  A=0x001 HL=0x002 DE=0x004 BC=0x008 IY=0x010
+   IX=0x020 SP=0x040 AP=0x080 FP=0x100.  */
 #define REG_CLASS_CONTENTS \
 { { 0x000 },	/* NO_REGS */		\
   { 0x001 },	/* A_REG */		\
-  { 0x002 },	/* BC_REG */		\
-  { 0x008 },	/* DE_REG */		\
-  { 0x004 },	/* HL_REG */		\
+  { 0x008 },	/* BC_REG */		\
+  { 0x004 },	/* DE_REG */		\
+  { 0x002 },	/* HL_REG */		\
   { 0x010 },	/* IY_REG */		\
-  { 0x00A },	/* BCDE_REGS */		\
-  { 0x00C },	/* HLDE_REGS (SImode: E:UHL) */	\
+  { 0x00C },	/* BCDE_REGS */		\
+  { 0x006 },	/* HLDE_REGS */		\
   { 0x00E },	/* PAIR_REGS */		\
   { 0x00F },	/* QI_REGS */		\
   { 0x01E },	/* WIDE_REGS */		\
   { 0x030 },	/* XY_REGS */		\
   { 0x1B0 },	/* IDX_PTR_REGS */	\
-  { 0x1B4 },	/* PTR_REGS */		\
+  { 0x1B2 },	/* PTR_REGS */		\
   { 0x1FF },	/* GENERAL_REGS */	\
   { 0x1FF } }	/* ALL_REGS */
 
@@ -233,9 +245,10 @@ enum reg_class
 #define INITIAL_ELIMINATION_OFFSET(FROM, TO, OFFSET)		\
   (OFFSET) = ez80_initial_elimination_offset ((FROM), (TO))
 
-/* The epilogue restores SP from IX, so pending argument pops before
-   the return can be dropped.  */
-#define EXIT_IGNORE_STACK 1
+/* The epilogue's `ld sp, ix' discards pending argument pops, but only in
+   functions that set up IX.  Functions with locals always do; otherwise
+   (ez80_frame_needed_p may still say no) the pops must be emitted.  */
+#define EXIT_IGNORE_STACK (maybe_ne (get_frame_size (), 0) || cfun->calls_alloca)
 
 /* Arguments are pushed; each push occupies a 3-byte slot.  */
 #define PUSH_ROUNDING(BYTES) ez80_push_rounding (BYTES)
@@ -297,5 +310,22 @@ struct GTY(()) machine_function
   /* Set once the prologue has decided whether IX needs setting up.  */
   int needs_frame;
 };
+
+
+/* The CEdev bit-count helpers return the operand width for zero.  */
+#define CLZ_DEFINED_VALUE_AT_ZERO(MODE, VALUE) \
+  ((VALUE) = GET_MODE_BITSIZE (MODE), 2)
+#define CTZ_DEFINED_VALUE_AT_ZERO(MODE, VALUE) \
+  ((VALUE) = GET_MODE_BITSIZE (MODE), 2)
+
+/* ez80-clang ABI: only bit 0 of a bool argument or return value is
+   defined (it returns true as -1).  Used by patches/bool-lsb-abi.patch.  */
+#define BOOL_ONLY_LSB_DEFINED 1
+
+#define ADJUST_INSN_LENGTH(INSN, LENGTH) \
+  ((LENGTH) += ez80_far_ix_length (INSN))
+
+#define FINAL_PRESCAN_INSN(INSN, OPVEC, NOPERANDS) \
+  ez80_final_prescan_insn (INSN, OPVEC, NOPERANDS)
 
 #endif /* GCC_EZ80_H */

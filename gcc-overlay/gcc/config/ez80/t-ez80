@@ -16,4 +16,8 @@
 # along with GCC; see the file COPYING3.  If not see
 # <http://www.gnu.org/licenses/>.
 
-# eZ80 target makefile fragment (nothing extra yet).
+# eZ80 target makefile fragment.
+
+ez80-c.o: $(srcdir)/config/ez80/ez80-c.cc
+	$(COMPILE) $<
+	$(POSTCOMPILE)

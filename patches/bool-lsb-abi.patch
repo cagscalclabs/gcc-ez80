@@ -1,0 +1,45 @@
+diff --git a/gcc/calls.cc b/gcc/calls.cc
+index d491a4146..91fdb0eba 100644
+--- a/gcc/calls.cc
++++ b/gcc/calls.cc
+@@ -4098,6 +4098,14 @@ expand_call (tree exp, rtx target, int ignore)
+ 
+   currently_expanding_call--;
+ 
++#ifdef BOOL_ONLY_LSB_DEFINED
++  /* Only bit 0 of a returned bool is defined by the target's ABI.  */
++  if (!ignore && !tail_call_insns && target && !CONSTANT_P (target)
++      && TREE_CODE (rettype) == BOOLEAN_TYPE
++      && SCALAR_INT_MODE_P (GET_MODE (target)))
++    target = expand_and (GET_MODE (target), target, const1_rtx, NULL_RTX);
++#endif
++
+   free (stack_usage_map_buf);
+   free (args);
+   return target;
+diff --git a/gcc/function.cc b/gcc/function.cc
+index 109821c16..e9a63c6e7 100644
+--- a/gcc/function.cc
++++ b/gcc/function.cc
+@@ -5213,6 +5213,21 @@ expand_function_start (tree subr)
+      In some cases this requires emitting insns.  */
+   assign_parms (subr);
+ 
++#ifdef BOOL_ONLY_LSB_DEFINED
++  /* Only bit 0 of a bool argument is defined by the target's ABI.  */
++  for (tree parm = DECL_ARGUMENTS (subr); parm; parm = DECL_CHAIN (parm))
++    if (TREE_CODE (TREE_TYPE (parm)) == BOOLEAN_TYPE && DECL_RTL_SET_P (parm))
++      {
++	rtx r = DECL_RTL (parm);
++	if ((REG_P (r) || MEM_P (r)) && SCALAR_INT_MODE_P (GET_MODE (r)))
++	  {
++	    rtx m = expand_and (GET_MODE (r), r, const1_rtx, NULL_RTX);
++	    if (m != r)
++	      emit_move_insn (r, m);
++	  }
++      }
++#endif
++
+   /* If function gets a static chain arg, store it.  */
+   if (cfun->static_chain_decl)
+     {

@@ -65,3 +65,30 @@ uint16_t F(dim1555)(uint16_t c, unsigned light) {
   unsigned r = (c >> 10) & 31, g = (c >> 5) & 31, b = c & 31;
   return (uint16_t)((r * light >> 5) << 10 | (g * light >> 5) << 5 | (b * light >> 5));
 }
+
+/* 16-bit compares (as values and branches, against registers and
+   constants), shifts and a 16-bit loop counter.  */
+uint16_t F(ops16)(uint16_t a, uint16_t b, uint8_t s) {
+  short sa = (short)a, sb = (short)b;
+  uint16_t h = 0;
+  h = h * 31 + (a == b);  h = h * 31 + (a != b);
+  h = h * 31 + (a < b);   h = h * 31 + (a <= b);
+  h = h * 31 + (a > b);   h = h * 31 + (a >= b);
+  h = h * 31 + (sa < sb); h = h * 31 + (sa <= sb);
+  h = h * 31 + (sa > sb); h = h * 31 + (sa >= sb);
+  h = h * 31 + ((a == 0x1234) | (a < 0x8000) << 1 | (sa < 0) << 2
+                | (sa >= 0) << 3 | (a > 300) << 4 | (sa < -5) << 5
+                | (a == 0) << 6 | (b != 0) << 7 | (sb > 1000) << 8
+                | (b <= 0xFF00) << 9);
+  h ^= a >> 1;  h ^= a >> 8;
+  h ^= (uint16_t)(sa >> 1);  h ^= (uint16_t)(sa >> 8);
+  h ^= a >> (s & 15);  h ^= (uint16_t)(sb >> (s & 15));
+  h ^= (uint16_t)(a << (s & 15));
+  if (a < b) h += 7;
+  if (sa > sb) h -= 3;
+  if (a == b) h ^= 0x5555;
+  if (sa < 0) h += 11;
+  if (b) h ^= 0x0F0F;
+  for (uint16_t i = a & 7; i != 0; i--) h += i;
+  return h;
+}

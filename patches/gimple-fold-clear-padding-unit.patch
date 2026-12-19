@@ -1,0 +1,14 @@
+diff --git a/gcc/gimple-fold.cc b/gcc/gimple-fold.cc
+index 1af0d5254..f0ad2b562 100644
+--- a/gcc/gimple-fold.cc
++++ b/gcc/gimple-fold.cc
+@@ -4191,7 +4191,8 @@ gimple_fold_builtin_realloc (gimple_stmt_iterator *gsi)
+ /* Number of bytes into which any type but aggregate, vector or
+    _BitInt types should fit.  */
+ static constexpr size_t clear_padding_unit
+-  = MAX_BITSIZE_MODE_ANY_MODE / BITS_PER_UNIT;
++  = ((MAX_BITSIZE_MODE_ANY_MODE / BITS_PER_UNIT + UNITS_PER_WORD - 1)
++     / UNITS_PER_WORD) * UNITS_PER_WORD;
+ /* Buffer size on which __builtin_clear_padding folding code works.  */
+ static const size_t clear_padding_buf_size = 32 * clear_padding_unit;
+ 

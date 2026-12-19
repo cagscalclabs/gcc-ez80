@@ -1,0 +1,103 @@
+diff --git a/gcc/expmed.cc b/gcc/expmed.cc
+index 6c761d36c..6ed5d4b11 100644
+--- a/gcc/expmed.cc
++++ b/gcc/expmed.cc
+@@ -976,6 +976,50 @@ store_integral_bit_field (rtx op0, opt_scalar_int_mode op0_mode,
+ 	  = smallest_int_mode_for_size (nwords * BITS_PER_WORD).require ();
+ 
+       last = get_last_insn ();
++
++      /* If the word size does not divide the value's size (e.g. 3-byte
++	 words and an 8-byte value), the value has no whole words to take
++	 apart; store it in 16-bit pieces shifted out of the value.  */
++      if (!WORDS_BIG_ENDIAN
++	  && fieldmode != BLKmode
++	  && (GET_MODE (value) == VOIDmode
++	      ? !multiple_p (bitsize, BITS_PER_WORD)
++	      : (SCALAR_INT_MODE_P (value_mode)
++		 && !multiple_p (GET_MODE_SIZE (value_mode), UNITS_PER_WORD))))
++	{
++	  scalar_int_mode vmode
++	    = GET_MODE (value) == VOIDmode
++	      ? smallest_int_mode_for_size (bitsize).require ()
++	      : as_a <scalar_int_mode> (value_mode);
++	  rtx v = GET_MODE (value) == VOIDmode ? value : force_reg (vmode, value);
++	  for (unsigned HOST_WIDE_INT pos = 0; pos < bitsize; pos += 16)
++	    {
++	      const unsigned HOST_WIDE_INT n = MIN (16, bitsize - pos);
++	      const unsigned HOST_WIDE_INT off
++		= reverse ? bitsize - pos - n : pos;
++	      if (REG_P (op0) && known_ge (bitnum + off,
++					   GET_MODE_BITSIZE (GET_MODE (op0))))
++		continue;
++	      rtx piece;
++	      if (CONST_SCALAR_INT_P (v))
++		piece = gen_int_mode (wi::extract_uhwi (rtx_mode_t (v, vmode),
++							pos, 16), HImode);
++	      else
++		{
++		  piece = expand_shift (RSHIFT_EXPR, vmode, v, pos, NULL_RTX, 1);
++		  piece = convert_to_mode (HImode, piece, 1);
++		}
++	      if (!store_bit_field_1 (op0, n, bitnum + off,
++				      bitregion_start, bitregion_end, HImode,
++				      piece, reverse, fallback_p, false))
++		{
++		  delete_insns_since (last);
++		  return false;
++		}
++	    }
++	  return true;
++	}
++
+       for (int i = 0; i < nwords; i++)
+ 	{
+ 	  /* Number of bits to be stored in this iteration, i.e. BITS_PER_WORD
+@@ -1925,6 +1969,47 @@ extract_integral_bit_field (rtx op0, opt_scalar_int_mode op0_mode,
+       unsigned int i;
+       rtx_insn *last;
+ 
++      /* If the word size does not divide the mode size (e.g. 3-byte words
++	 and an 8-byte mode), the target has no whole words to fill;
++	 assemble it from zero-extended 16-bit pieces instead.  */
++      scalar_int_mode imode;
++      if (!backwards
++	  && is_a <scalar_int_mode> (mode, &imode)
++	  && !multiple_p (GET_MODE_SIZE (imode), UNITS_PER_WORD))
++	{
++	  last = get_last_insn ();
++	  rtx acc = NULL_RTX;
++	  for (unsigned HOST_WIDE_INT pos = 0; pos < bitsize; pos += 16)
++	    {
++	      const unsigned HOST_WIDE_INT n = MIN (16, bitsize - pos);
++	      const unsigned HOST_WIDE_INT off
++		= reverse ? bitsize - pos - n : pos;
++	      rtx piece = extract_bit_field_1 (op0, n, bitnum + off, 1,
++					       NULL_RTX, HImode, HImode,
++					       reverse, fallback_p, NULL);
++	      if (!piece)
++		{
++		  delete_insns_since (last);
++		  return NULL;
++		}
++	      piece = convert_to_mode (imode, piece, 1);
++	      piece = expand_shift (LSHIFT_EXPR, imode, piece, pos, NULL_RTX, 1);
++	      acc = acc ? expand_binop (imode, ior_optab, acc, piece, NULL_RTX,
++					1, OPTAB_LIB_WIDEN)
++			: piece;
++	    }
++	  if (!unsignedp && bitsize < GET_MODE_BITSIZE (imode))
++	    {
++	      acc = expand_shift (LSHIFT_EXPR, imode, acc,
++				  GET_MODE_BITSIZE (imode) - bitsize,
++				  NULL_RTX, 0);
++	      acc = expand_shift (RSHIFT_EXPR, imode, acc,
++				  GET_MODE_BITSIZE (imode) - bitsize,
++				  NULL_RTX, 0);
++	    }
++	  return acc;
++	}
++
+       if (target == 0 || !REG_P (target) || !valid_multiword_target_p (target))
+ 	target = gen_reg_rtx (mode);
+ 

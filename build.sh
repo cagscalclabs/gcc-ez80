@@ -40,10 +40,20 @@ if [ -e "$DEST" ] && [ ! -L "$DEST" ]; then
 fi
 ln -sfn "$ROOT/gcc-overlay/gcc/config/ez80" "$DEST"
 
-# 3. Register the target in config.gcc (once).
-if ! grep -q 'cpu_type=ez80' "$SRC/gcc/config.gcc"; then
-  echo ">> patching config.gcc"
-  patch -d "$SRC" -p1 < "$ROOT/patches/config.gcc.patch"
+# 3. Apply patches/*.patch (config.gcc registration plus small generic
+#    fixes).  Re-applied from pristine sources whenever any patch changes;
+#    the applied set is remembered in the source tree.
+APPLIED="$SRC/.ez80-patches"
+if ! cat "$ROOT"/patches/*.patch | cmp -s - "$APPLIED"; then
+  echo ">> applying patches"
+  for p in "$ROOT"/patches/*.patch; do
+    files=$(sed -n 's|^+++ b/||p' "$p")
+    (cd "$SRC" && git checkout -q -- $files)
+  done
+  for p in "$ROOT"/patches/*.patch; do
+    patch -s -d "$SRC" -p1 < "$p"
+  done
+  cat "$ROOT"/patches/*.patch > "$APPLIED"
 fi
 
 # 4. Host libraries.

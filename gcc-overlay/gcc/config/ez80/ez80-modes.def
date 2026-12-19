@@ -21,9 +21,14 @@
 
 FRACTIONAL_INT_MODE (PSI, 24, 3);
 
+/* 48-bit integers, the `__int48' type of ez80-clang (UDE:UHL).  */
+FRACTIONAL_INT_MODE (PDI, 48, 6);
+INT_N (PDI, 48);
+
 /* Match ez80-clang's data layout: everything is byte aligned except
    16-bit integers, which are 2-byte aligned.  */
 ADJUST_ALIGNMENT (PSI, 1);
+ADJUST_ALIGNMENT (PDI, 1);
 ADJUST_ALIGNMENT (SI, 1);
 ADJUST_ALIGNMENT (DI, 1);
 ADJUST_ALIGNMENT (TI, 1);

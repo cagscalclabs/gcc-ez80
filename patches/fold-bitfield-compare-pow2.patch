@@ -1,0 +1,15 @@
+diff --git a/gcc/fold-const.cc b/gcc/fold-const.cc
+index 56503e570..627e49e71 100644
+--- a/gcc/fold-const.cc
++++ b/gcc/fold-const.cc
+@@ -4960,6 +4960,10 @@ optimize_bit_field_compare (location_t loc, enum tree_code code,
+      within it. If the new reference is the same size as the original, we
+      won't optimize anything, so return zero.  */
+   nbitsize = GET_MODE_BITSIZE (nmode);
++  /* The alignment arithmetic below needs a power-of-two mode size (not,
++     e.g., a 24-bit PSImode word).  */
++  if (!pow2p_hwi (nbitsize))
++    return 0;
+   nbitpos = lbitpos & ~ (nbitsize - 1);
+   lbitpos -= nbitpos;
+   if (nbitsize == lbitsize)

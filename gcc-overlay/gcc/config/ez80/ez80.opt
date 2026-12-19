@@ -21,3 +21,22 @@
 mframeset
 Target Var(ez80_use_frameset) Init(-1)
 Use the __frameset/__frameset0 runtime helpers in prologues (default when optimizing for size).
+
+; Warning options that only ez80-clang knows.  CEdev projects (and the
+; toolchain's own tests) put them in CFLAGS, so accept and ignore them
+; rather than fail the build.
+Wimplicit-float-conversion
+C ObjC Ignore Warning
+Accepted for ez80-clang compatibility; does nothing.
+
+Wimplicit-int-float-conversion
+C ObjC Ignore Warning
+Accepted for ez80-clang compatibility; does nothing.
+
+Wimplicit-int-conversion
+C ObjC Ignore Warning
+Accepted for ez80-clang compatibility; does nothing.
+
+Wshorten-64-to-32
+C ObjC Ignore Warning
+Accepted for ez80-clang compatibility; does nothing.
