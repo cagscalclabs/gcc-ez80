@@ -515,10 +515,14 @@ ez80_init_machine_status (void)
   return ggc_cleared_alloc<machine_function> ();
 }
 
+/* Optimization flags this target cannot use or gains nothing from.  Run
+   from TARGET_OPTION_OVERRIDE and again from
+   TARGET_OVERRIDE_OPTIONS_AFTER_CHANGE, since #pragma GCC optimize and
+   __attribute__((optimize)) recompute the -O defaults per function and
+   would otherwise turn these back on (store merging then hangs).  */
 static void
-ez80_option_override (void)
+ez80_override_options_after_change (void)
 {
-  init_machine_status = ez80_init_machine_status;
   /* There is no unwinder; avoid emitting tables nobody reads.  */
   flag_asynchronous_unwind_tables = 0;
   flag_unwind_tables = 0;
@@ -543,6 +547,15 @@ ez80_option_override (void)
   /* lower-subreg splits __int48 into two 3-byte words and then cannot
      handle 2-byte subregs that straddle them (unions of int48_t and
      uint16_t[3]).  Wide values live in fixed helper registers anyway.  */
+  flag_split_wide_types = 0;
+  flag_split_wide_types_early = 0;
+}
+
+static void
+ez80_option_override (void)
+{
+  init_machine_status = ez80_init_machine_status;
+  ez80_override_options_after_change ();
   /* No debug info is emitted for this target.  CEdev's `make debug' asks
      for DWARF (-gdwarf-5 -g3); warn and build without it instead of
      failing.  (A bare -g already gets the generic warning.)  */
@@ -559,9 +572,6 @@ ez80_option_override (void)
   if (ez80_mllvm_arg)
     warning (0, "%<-mllvm %s%> is an ez80-clang option; ignoring it",
 	     ez80_mllvm_arg);
-
-  flag_split_wide_types = 0;
-  flag_split_wide_types_early = 0;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -2593,6 +2603,8 @@ ez80_cannot_substitute_mem_equiv_p (rtx mem)
 
 #undef  TARGET_OPTION_OVERRIDE
 #define TARGET_OPTION_OVERRIDE ez80_option_override
+#undef  TARGET_OVERRIDE_OPTIONS_AFTER_CHANGE
+#define TARGET_OVERRIDE_OPTIONS_AFTER_CHANGE ez80_override_options_after_change
 
 #undef  TARGET_PRINT_OPERAND
 #define TARGET_PRINT_OPERAND ez80_print_operand
