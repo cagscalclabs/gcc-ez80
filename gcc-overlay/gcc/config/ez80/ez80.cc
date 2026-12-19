@@ -56,6 +56,7 @@
 #include "targhooks.h"
 #include "function-abi.h"
 #include "rtl-iter.h"
+#include "opts.h"
 
 /* This file should be included last.  */
 #include "target-def.h"
@@ -532,6 +533,13 @@ ez80_option_override (void)
   /* Store merging assumes power-of-two word sizes (and loops forever
      with 24-bit words).  */
   flag_store_merging = 0;
+  /* The pipeline description in ez80.md is a placeholder (see there); an
+     in-order CPU without overlap gains nothing from scheduling, and the
+     pre-allocation scheduler raises register pressure.  */
+  if (!OPTION_SET_P (flag_schedule_insns))
+    flag_schedule_insns = 0;
+  if (!OPTION_SET_P (flag_schedule_insns_after_reload))
+    flag_schedule_insns_after_reload = 0;
   /* lower-subreg splits __int48 into two 3-byte words and then cannot
      handle 2-byte subregs that straddle them (unions of int48_t and
      uint16_t[3]).  Wide values live in fixed helper registers anyway.  */
@@ -883,15 +891,26 @@ ez80_output_addpsi (rtx_insn *, rtx *ops)
     case 6:
       return "push\tde\n\tld\tde, %2\n\tadd\thl, de\n\tpop\tde";
     case 7:
-      /* IY = IX/IY + any constant, without touching HL (frame addresses
-	 beyond the 8-bit displacement range while HL is live).  */
-      if (REGNO (ops[1]) == EZ80_IY)
-	return "push\tde\n\tld\tde, %2\n\tadd\tiy, de\n\tpop\tde";
-      return "lea\tiy, %1 + 0\n\tpush\tde\n\tld\tde, %2\n\tadd\tiy, de\n\tpop\tde";
-    case 8:
-      if (REGNO (ops[0]) == EZ80_DE)
-	return "lea\tde, %1 + 0\n\tpush\thl\n\tld\thl, %2\n\tadd\thl, de\n\tex\tde, hl\n\tpop\thl";
-      return "lea\tbc, %1 + 0\n\tpush\thl\n\tld\thl, %2\n\tadd\thl, bc\n\tpush\thl\n\tpop\tbc\n\tpop\thl";
+      /* Any wide register = IX/IY + any constant (frame addresses beyond
+	 the 8-bit displacement range), touching nothing else.  One
+	 alternative for all four destinations: a separate IY one let LRA
+	 narrow a reload to IY while IY was also needed for an address in
+	 the same insn ("unable to find a register to spill").  */
+      switch (REGNO (ops[0]))
+	{
+	case EZ80_IY:
+	  if (REGNO (ops[1]) == EZ80_IY)
+	    return "push\tde\n\tld\tde, %2\n\tadd\tiy, de\n\tpop\tde";
+	  return "lea\tiy, %1 + 0\n\tpush\tde\n\tld\tde, %2\n\tadd\tiy, de\n\tpop\tde";
+	case EZ80_HL:
+	  return "lea\thl, %1 + 0\n\tpush\tde\n\tld\tde, %2\n\tadd\thl, de\n\tpop\tde";
+	case EZ80_DE:
+	  return "lea\tde, %1 + 0\n\tpush\thl\n\tld\thl, %2\n\tadd\thl, de\n\tex\tde, hl\n\tpop\thl";
+	case EZ80_BC:
+	  return "lea\tbc, %1 + 0\n\tpush\thl\n\tld\thl, %2\n\tadd\thl, bc\n\tpush\thl\n\tpop\tbc\n\tpop\thl";
+	default:
+	  gcc_unreachable ();
+	}
     default:
       gcc_unreachable ();
     }
@@ -1421,15 +1440,22 @@ ez80_output_cbranchhi (rtx_insn *insn, rtx *ops)
 	  return ez80_branch_template (code == EQ ? "z" : "nz", short_ok);
 	}
       output_asm_insn ("ld\ta, %L1\n\tcp\ta, %L2", ops);
+      char buf[32];
       if (code == NE)
 	{
-	  output_asm_insn (ez80_branch_template ("nz", short_ok), ops);
+	  /* Low bytes differ: skip LD A,H1 (1) and CP A,H2 (1 or 2) to the
+	     final JR/JP NZ, which is then taken.  The only branch to the
+	     label must be the last instruction: branch shortening measures
+	     a forward branch from the end of the insn, so an earlier JR to
+	     the label could be up to 5 bytes out of range.  */
+	  int skip = 2 + 1 + (REG_P (ops[2]) ? 1 : 2);
+	  snprintf (buf, sizeof buf, "jr\tnz, $+%d", skip);
+	  output_asm_insn (buf, ops);
 	  output_asm_insn ("ld\ta, %H1\n\tcp\ta, %H2", ops);
 	  return ez80_branch_template ("nz", short_ok);
 	}
       /* Skip LD A,H1 (1), CP A,H2 (1 or 2) and the branch (2 or 4).  */
       int skip = 2 + 1 + (REG_P (ops[2]) ? 1 : 2) + (short_ok ? 2 : 4);
-      char buf[32];
       snprintf (buf, sizeof buf, "jr\tnz, $+%d", skip);
       output_asm_insn (buf, ops);
       output_asm_insn ("ld\ta, %H1\n\tcp\ta, %H2", ops);
