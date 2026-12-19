@@ -36,7 +36,16 @@ recipe() {
   case $kind in
     example|khicas)
       extra=()
-      [ "$kind" = khicas ] && extra=(APPLANG=en VARIANT=normal)
+      if [ "$kind" = khicas ]; then
+        extra=(APPLANG=en VARIANT=normal)
+        if [ "$COMPILER" = gcc ]; then
+          # src/graphic.c defines sdk_rgb as a C99 plain `inline` with no
+          # extern declaration, so no out-of-line copy exists; clang inlines
+          # every call, ez80-gcc at -Oz does not and the link fails.  GNU89
+          # inline semantics emit the out-of-line copy.
+          sed 's/^CFLAGS = /CFLAGS = -fgnu89-inline /' makefile > makefile.tmp && mv makefile.tmp makefile
+        fi
+      fi
       if [ -f src/gfx/convimg.yaml ]; then make gfx || return; fi
       make -k -j"$JOBS" LTO="$LTO" "${extra[@]}" ;;
     libtexce-matrix)

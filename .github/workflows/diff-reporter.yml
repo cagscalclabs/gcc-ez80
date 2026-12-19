@@ -127,7 +127,7 @@ jobs:
   diff:
     needs: toolchain
     name: ${{ matrix.name }}
-    runs-on: ubuntu-24.04 # its gcc-14 builds libtexce's C23 case generator
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -136,7 +136,6 @@ jobs:
     env:
       LTO: ${{ inputs.lto }}
       JOBS: 4
-      HOST_CC: gcc-14
     steps:
       - uses: actions/checkout@v7
         with:
@@ -174,6 +173,20 @@ jobs:
           path: convbin
           submodules: recursive
           persist-credentials: false
+
+      # libtexce's case generator uses C23 #embed (GCC 15+).
+      - name: "[libtexce] Install GCC 15"
+        if: matrix.kind == 'libtexce-matrix'
+        run: |
+          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          sudo apt-get update && sudo apt-get install -y gcc-15
+          echo "HOST_CC=gcc-15" >> "$GITHUB_ENV"
+
+      # ce-libify generates headers with libclang's Python bindings (the
+      # packages lwip-ce's build.yml installs).
+      - name: "[lwip-ce] Install libclang"
+        if: matrix.kind == 'lwip-ce'
+        run: sudo apt-get update && sudo apt-get install -y unifdef python3-clang libclang-dev
 
       - name: "[lwip-ce] Set up Go"
         if: matrix.kind == 'lwip-ce'
@@ -245,14 +258,11 @@ jobs:
               if d.get("exit") != "0":
                   return f"failed ({b:,})" if b else "failed"
               return f"{b:,}"
-          rows, totals = [], {"clang": 0, "gcc": 0}
+          rows = []
           for name in sorted(os.listdir("asm")):
               p = os.path.join("asm", name)
               c, g = info(os.path.join(p, "asm-clang.s")), info(os.path.join(p, "asm-gcc.s"))
               cb, gb = int(c.get("output_bytes", 0) or 0), int(g.get("output_bytes", 0) or 0)
-              if cb and gb and c.get("exit") == g.get("exit") == "0":
-                  totals["clang"] += cb
-                  totals["gcc"] += gb
               try:
                   with open(os.path.join(p, "asm.diff"), errors="replace") as f:
                       dl = sum(1 for l in f if l[:1] in "+-" and l[:3] not in ("+++", "---"))
@@ -266,9 +276,6 @@ jobs:
           print("|---|--:|--:|")
           for name, c, g, *_ in rows:
               print(f"| {name} | {size(c)} | {size(g)} |")
-          if totals["clang"]:
-              print(f"| **total (both built)** | **{totals['clang']:,}** | **{totals['gcc']:,}** "
-                    f"({totals['gcc'] / totals['clang']:.3f}×) |")
           print()
           print("Size: the binary the CEdev makefile links (bin/NAME.8xp/.8ek/.8xv), summed over a project's programs; installer and data files are not counted.")
           print()
