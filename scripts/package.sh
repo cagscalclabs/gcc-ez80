@@ -42,7 +42,9 @@ done
 cp -R "$PREFIX/libexec" "$D/"
 cp -R "$PREFIX/lib/gcc" "$D/lib/"
 find "$D" -depth \( -name plugin -o -name install-tools \) -exec rm -rf {} +
-find "$D/libexec" \( -name 'lto1*' -o -name 'lto-wrapper*' -o -name 'liblto_plugin*' \) -exec rm -f {} +
+# lto1 stays: CEdev's makefile (LTO = YES) runs `ez80-gcc -x lto` itself.
+# lto-wrapper and the linker plugin are only for GCC-driven links.
+find "$D/libexec" \( -name 'lto-wrapper*' -o -name 'liblto_plugin*' \) -exec rm -f {} +
 
 cp "$LIB" "$D/lib/ez80-gcc/libez80gcc.a"
 
@@ -79,7 +81,8 @@ inside your CEdev folder:
     make COMPILER=gcc
 
 or put `COMPILER = gcc` in its makefile. C files are compiled by ez80-gcc
-and LTO is turned off; C++, assembly, libraries and linking are unchanged.
+and, with LTO = YES (CEdev's default), optimized together by ez80-gcc's
+LTO; C++, assembly, libraries and linking are unchanged.
 
 Without the patch you can still compile a file yourself:
 

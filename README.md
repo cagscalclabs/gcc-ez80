@@ -121,8 +121,11 @@ COMPILER = gcc
 EZ80_GCC = /path/to/ez80-gcc   # default: $(CEDEV)/bin/ez80-gcc
 ```
 
-With `COMPILER = gcc`, C files are compiled by ez80-gcc and LTO is turned off
-(it needs clang bitcode). C++ files, assembly, libraries and linking are
+With `COMPILER = gcc`, C files are compiled by ez80-gcc. With `LTO = YES`
+(CEdev's default) each C file is compiled to GCC IR (`-flto`) and all of them
+are compiled together into one `lto.s` (`ez80-gcc -x lto`), as CEdev does with
+clang bitcode; unused functions are still dropped by `--gc-sections`. C++
+files are built by ez80-clang without LTO. Assembly, libraries and linking are
 unchanged. `CFLAGS` such as `-Oz`, `-Os` and `-O2` are passed through as-is.
 C defaults to `-std=gnu17`, like ez80-clang. ez80-clang's `-mllvm <option>`
 is accepted and ignored with a warning, and so is `-g` (no debug info).
