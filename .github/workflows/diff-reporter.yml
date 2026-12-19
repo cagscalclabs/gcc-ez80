@@ -14,9 +14,9 @@ on:
     inputs:
       ez80-gcc:
         description: >-
-          ez80-gcc to use: "build" (from this commit) or a gcc-ez80 release
-          tag (e.g. nightly)
-        default: build
+          ez80-gcc to use: a gcc-ez80 release tag (default nightly), or
+          "build" to build it from this commit (adds ~30+ minutes)
+        default: nightly
         type: string
       lto:
         description: LTO setting for every build (NO gives one asm file per source file)
