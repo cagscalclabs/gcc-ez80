@@ -159,23 +159,28 @@ jobs:
           grep -q '^_s:' smoke.s && grep -q '^_f:' smoke.s
           work/install/bin/ez80-gcc --version
 
-      - name: Save the install tree and GCC license/version files
+      # Build input for the package job only (not something to download):
+      # the raw install tree plus GCC's license and version files.
+      - name: Stage the install tree for packaging
         run: |
-          mkdir -p dist/gcc-src/gcc
-          cp work/gcc-*/COPYING.RUNTIME dist/gcc-src/
-          cp work/gcc-*/gcc/BASE-VER dist/gcc-src/gcc/
-          git -C "$(ls -d work/gcc-*/ | head -1)" rev-parse HEAD > dist/gcc-src/REVISION
-          tar -C work -czf dist/install.tar.gz install
+          mkdir -p stage/gcc-src/gcc
+          cp work/gcc-*/COPYING.RUNTIME stage/gcc-src/
+          cp work/gcc-*/gcc/BASE-VER stage/gcc-src/gcc/
+          git -C "$(ls -d work/gcc-*/ | head -1)" rev-parse HEAD > stage/gcc-src/REVISION
+          tar -C work -czf stage/install.tar.gz install
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ez80-gcc-${{ matrix.name }}
-          path: dist/
+          name: stage-${{ matrix.name }}
+          path: stage/
+          retention-days: 1
 
   runtime:
     # Builds libez80gcc.a (target code, the same for every host) with the
-    # Linux compiler, then every CEdev example with COMPILER=gcc.
-    needs: build
+    # Linux compiler, then every CEdev example with COMPILER=gcc.  Only
+    # needs the Linux build, so another platform failing doesn't stop it.
+    needs: [check, build]
+    if: ${{ !cancelled() && needs.check.outputs.build == 'true' }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
@@ -184,14 +189,14 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: ez80-gcc-linux
-          path: dist
+          name: stage-linux
+          path: stage
 
       - name: Unpack ez80-gcc and CEdev ${{ env.CEDEV_VERSION }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p "$RUNNER_TEMP/gcc" && tar -C "$RUNNER_TEMP/gcc" -xzf dist/install.tar.gz
+          mkdir -p "$RUNNER_TEMP/gcc" && tar -C "$RUNNER_TEMP/gcc" -xzf stage/install.tar.gz
           gh release download "$CEDEV_VERSION" -R CE-Programming/toolchain -p CEdev-Linux.tar.gz -D "$RUNNER_TEMP"
           tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/CEdev-Linux.tar.gz"
           chmod +x "$RUNNER_TEMP"/CEdev/bin/* "$RUNNER_TEMP"/CEdev/binutils/bin/*
@@ -214,18 +219,29 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: libez80gcc
+          name: stage-libez80gcc
           path: libez80gcc.a
+          retention-days: 1
 
-  nightly:
-    needs: [build, runtime]
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    concurrency:
-      group: nightly-release
-      cancel-in-progress: false
+  package:
+    # Turns each platform's install tree into the archive users download:
+    # CEdev layout, only the files CEdev needs, plus libez80gcc.a, the
+    # makefile patch, readme and licenses.  These are the run's artifacts.
+    # Each platform packages on its own, so one failed build doesn't hold
+    # back the others.
+    needs: [check, build, runtime]
+    if: ${{ !cancelled() && needs.check.outputs.build == 'true' && needs.runtime.result == 'success' }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux, ext: tar.gz }
+          - { name: macos-intel, ext: tar.gz }
+          - { name: macos-arm, ext: tar.gz }
+          - { name: windows, ext: zip }
+    env:
+      ARCHIVE: ez80-gcc_${{ matrix.name }}_nightly.${{ matrix.ext }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -233,24 +249,133 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          path: artifacts
+          name: stage-${{ matrix.name }}
+          path: stage
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: stage-libez80gcc
+          path: lib
 
       - name: Package
         run: |
-          for p in linux:tar.gz macos-intel:tar.gz macos-arm:tar.gz windows:zip; do
-            name=${p%%:*} ext=${p#*:}
-            a=artifacts/ez80-gcc-$name
-            mkdir -p "$a/x" && tar -C "$a/x" -xzf "$a/install.tar.gz"
-            scripts/package.sh "$a/x/install" artifacts/libez80gcc/libez80gcc.a \
-              "$a/gcc-src" "ez80-gcc_${name}_nightly.$ext"
+          mkdir x && tar -C x -xzf stage/install.tar.gz
+          scripts/package.sh x/install lib/libez80gcc.a stage/gcc-src "$ARCHIVE"
+
+      - name: Check the archive contents
+        run: |
+          case $ARCHIVE in
+            *.zip) unzip -Z1 "$ARCHIVE" ;;
+            *) tar -tzf "$ARCHIVE" ;;
+          esac | sed 's|/$||' | sort > files.txt
+          cat files.txt
+          fail=0
+          # Everything the compiler and CEdev's makefile need.
+          for re in \
+              '^CEdev/bin/ez80-gcc(\.exe)?$' \
+              '^CEdev/libexec/gcc/z80-none-elf/[^/]+/cc1(\.exe)?$' \
+              '^CEdev/libexec/gcc/z80-none-elf/[^/]+/lto1(\.exe)?$' \
+              '^CEdev/lib/gcc/z80-none-elf/[^/]+/include/stddef\.h$' \
+              '^CEdev/lib/ez80-gcc/libez80gcc\.a$' \
+              '^CEdev/share/ez80-gcc/makefile\.mk\.patch$' \
+              '^CEdev/share/ez80-gcc/README\.txt$' \
+              '^CEdev/share/ez80-gcc/source-info\.txt$' \
+              '^CEdev/share/ez80-gcc/license/COPYING3$' \
+              '^CEdev/share/ez80-gcc/license/COPYING\.RUNTIME$'; do
+            grep -Eq "$re" files.txt || { echo "::error::missing $re"; fail=1; }
           done
-          ls -l ez80-gcc_*
+          # Only gcc's own paths, so extracting over CEdev replaces nothing.
+          if grep -Ev '^CEdev(/(bin|lib|libexec|share))?$|^CEdev/bin/ez80-(gcc|cpp)(\.exe)?$|^CEdev/(libexec/gcc|lib/gcc|lib/ez80-gcc|share/ez80-gcc)(/|$)' files.txt; then
+            echo "::error::files outside gcc's own paths (listed above)"; fail=1
+          fi
+          # None of the tools that are useless with CEdev.
+          if grep -E 'gcov|lto-dump|gcc-(ar|nm|ranlib)|collect2|lto-wrapper|liblto_plugin|/plugin(/|$)|install-tools|z80-none-elf-gcc' files.txt; then
+            echo "::error::unneeded files (listed above)"; fail=1
+          fi
+          # Executables keep their permissions in the tarballs.
+          case $ARCHIVE in
+            *.tar.gz)
+              tar -tvzf "$ARCHIVE" | grep -E ' CEdev/(bin/ez80-gcc|libexec/gcc/z80-none-elf/[^/]+/(cc1|lto1))$' > exec.txt
+              cat exec.txt
+              [ "$(grep -c '^-rwx' exec.txt)" = 3 ] || { echo "::error::executables lost +x"; fail=1; } ;;
+          esac
+          exit $fail
+
+      - name: "[Linux] Install it as the README says and build a program"
+        if: matrix.name == 'linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          gh release download "$CEDEV_VERSION" -R CE-Programming/toolchain -p CEdev-Linux.tar.gz
+          tar -xzf CEdev-Linux.tar.gz
+          chmod +x CEdev/bin/* CEdev/binutils/bin/*
+          tar -xzf "$GITHUB_WORKSPACE/$ARCHIVE"
+          (cd CEdev && patch -p1 < share/ez80-gcc/makefile.mk.patch)
+          # Nothing but CEdev on PATH and no EZ80_GCC: the defaults must work.
+          export PATH="$RUNNER_TEMP/CEdev/bin:$PATH"
+          cp -R CEdev/examples/hello_world hello
+          make -C hello COMPILER=gcc V=1 | tee build.log
+          grep -q 'ez80-gcc' build.log
+          ls -l hello/bin/*.8xp
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ez80-gcc_${{ matrix.name }}_nightly
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  cleanup:
+    # Delete the stage-* build inputs of every platform that packaged, so
+    # the run's downloads are only the finished archives.  A platform that
+    # failed keeps its stage artifact (for a day) for debugging.
+    needs: package
+    if: ${{ !cancelled() && needs.package.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts
+        run: |
+          names=$(gh api "$RUN" --paginate --jq '.artifacts[].name')
+          packaged=$(echo "$names" | sed -n 's/^ez80-gcc_\(.*\)_nightly$/\1/p')
+          for p in $packaged; do
+            gh api "$RUN" --paginate --jq ".artifacts[] | select(.name == \"stage-$p\") | .id" |
+              while read -r id; do
+                gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"
+                echo "deleted stage-$p"
+              done
+          done
+          if [ "$(echo "$packaged" | grep -c .)" = 4 ]; then
+            gh api "$RUN" --paginate --jq '.artifacts[] | select(.name == "stage-libez80gcc") | .id' |
+              while read -r id; do gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"; done
+          fi
+
+  nightly:
+    # Publishes only when every platform packaged.
+    needs: package
+    if: ${{ github.ref == 'refs/heads/main' && needs.package.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: nightly-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ez80-gcc_*_nightly
+          merge-multiple: true
 
       - name: Publish the nightly release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gcc_ver=$(cat artifacts/ez80-gcc-linux/gcc-src/gcc/BASE-VER)
+          ls -l ez80-gcc_*_nightly.*
+          gcc_ver=$(tar -xzOf ez80-gcc_linux_nightly.tar.gz CEdev/share/ez80-gcc/source-info.txt | sed -n 's/^GCC: \([^ ]*\).*/\1/p')
           cat > notes.md <<EOF
           Automated build of \`${GITHUB_SHA::7}\` on GCC $gcc_ver, $(date -u +'%Y-%m-%d %H:%M UTC').
 

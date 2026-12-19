@@ -43,8 +43,9 @@ cp -R "$PREFIX/libexec" "$D/"
 cp -R "$PREFIX/lib/gcc" "$D/lib/"
 find "$D" -depth \( -name plugin -o -name install-tools \) -exec rm -rf {} +
 # lto1 stays: CEdev's makefile (LTO = YES) runs `ez80-gcc -x lto` itself.
-# lto-wrapper and the linker plugin are only for GCC-driven links.
-find "$D/libexec" \( -name 'lto-wrapper*' -o -name 'liblto_plugin*' \) -exec rm -f {} +
+# collect2, lto-wrapper and the linker plugin are only for GCC-driven
+# links; CEdev links with its own ld.
+find "$D/libexec" \( -name 'collect2*' -o -name 'lto-wrapper*' -o -name 'liblto_plugin*' \) -exec rm -f {} +
 
 cp "$LIB" "$D/lib/ez80-gcc/libez80gcc.a"
 
