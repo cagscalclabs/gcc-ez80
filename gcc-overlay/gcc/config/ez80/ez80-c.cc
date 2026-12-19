@@ -170,40 +170,21 @@ static const char *const ez80_clang_macros[] = {
 };
 
 /* ez80-clang builtins that GCC lacks, written in terms of GCC's generic
-   builtins.  CEdev's <stdbit.h> and <ez80_builtin.h> call some of them
-   without checking __has_builtin.  (int is 24 bits wide.)  */
+   builtins.  Only names ez80-clang really provides belong here: CEdev
+   headers test the others with __has_builtin and fall back to libcrt, and
+   programs are free to define them (the toolchain's math_test example
+   defines its own __builtin_bswap48), which a macro would break.
+   (int is 24 bits wide.)  */
 static const char *const ez80_clang_builtins[] = {
-  "__builtin_clzc(x)=__builtin_clzg((unsigned char)(x), 8)",
   "__builtin_clzs(x)=__builtin_clzg((unsigned short)(x), 16)",
-  "__builtin_clzi48(x)=__builtin_clzg((unsigned __int48)(x), 48)",
-  "__builtin_ctzc(x)=__builtin_ctzg((unsigned char)(x), 8)",
   "__builtin_ctzs(x)=__builtin_ctzg((unsigned short)(x), 16)",
-  "__builtin_ctzi48(x)=__builtin_ctzg((unsigned __int48)(x), 48)",
-  "__builtin_popcountc(x)=__builtin_popcount((unsigned char)(x))",
-  "__builtin_popcounts(x)=__builtin_popcount((unsigned short)(x))",
-  "__builtin_popcounti48(x)=__builtin_popcountg((unsigned __int48)(x))",
-  "__builtin_parityc(x)=__builtin_parity((unsigned char)(x))",
-  "__builtin_paritys(x)=__builtin_parity((unsigned short)(x))",
-  "__builtin_parityi48(x)=__builtin_parityg((unsigned __int48)(x))",
-  "__builtin_ffsc(x)=__builtin_ffs((unsigned char)(x))",
-  "__builtin_ffss(x)=__builtin_ffs((unsigned short)(x))",
-  "__builtin_ffsi48(x)=__builtin_ffsll((long long)(unsigned __int48)(x))",
-  "__builtin_clrsbc(x)=(__builtin_clrsb((signed char)(x)) - 16)",
-  "__builtin_clrsbs(x)=(__builtin_clrsb((short)(x)) - 8)",
-  "__builtin_clrsbi48(x)=(__builtin_clrsbll((long long)(__int48)(x)) - 16)",
-  "__builtin_bswap24(x)=((unsigned int)(__builtin_bswap32((unsigned long)(unsigned int)(x)) >> 8))",
-  "__builtin_bswap48(x)=((unsigned __int48)(__builtin_bswap64((unsigned long long)(unsigned __int48)(x)) >> 16))",
   "__builtin_rotateleft8(x,n)=__builtin_stdc_rotate_left((unsigned char)(x), (n))",
   "__builtin_rotateleft16(x,n)=__builtin_stdc_rotate_left((unsigned short)(x), (n))",
-  "__builtin_rotateleft24(x,n)=__builtin_stdc_rotate_left((unsigned int)(x), (n))",
   "__builtin_rotateleft32(x,n)=__builtin_stdc_rotate_left((unsigned long)(x), (n))",
-  "__builtin_rotateleft48(x,n)=__builtin_stdc_rotate_left((unsigned __int48)(x), (n))",
   "__builtin_rotateleft64(x,n)=__builtin_stdc_rotate_left((unsigned long long)(x), (n))",
   "__builtin_rotateright8(x,n)=__builtin_stdc_rotate_right((unsigned char)(x), (n))",
   "__builtin_rotateright16(x,n)=__builtin_stdc_rotate_right((unsigned short)(x), (n))",
-  "__builtin_rotateright24(x,n)=__builtin_stdc_rotate_right((unsigned int)(x), (n))",
   "__builtin_rotateright32(x,n)=__builtin_stdc_rotate_right((unsigned long)(x), (n))",
-  "__builtin_rotateright48(x,n)=__builtin_stdc_rotate_right((unsigned __int48)(x), (n))",
   "__builtin_rotateright64(x,n)=__builtin_stdc_rotate_right((unsigned long long)(x), (n))",
 };
 

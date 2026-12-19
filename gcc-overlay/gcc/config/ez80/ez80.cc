@@ -546,6 +546,12 @@ ez80_option_override (void)
       debug_info_level = DINFO_LEVEL_NONE;
     }
 
+  /* -mllvm <arg> is an ez80-clang backend option that CEdev projects put
+     in CFLAGS (e.g. -mllvm -inline-threshold=100).  Accept it and warn.  */
+  if (ez80_mllvm_arg)
+    warning (0, "%<-mllvm %s%> is an ez80-clang option; ignoring it",
+	     ez80_mllvm_arg);
+
   flag_split_wide_types = 0;
   flag_split_wide_types_early = 0;
 }
@@ -1695,7 +1701,7 @@ ez80_c_bitint_type_info (int, struct bitint_info *info)
   return true;
 }
 
-/* Target builtins: ez80-clang's __builtin_bitreverse{8,16,24,32,48,64}.  */
+/* Target builtins: ez80-clang's __builtin_bitreverse{8,16,24,32,64}.  */
 enum ez80_builtin
 {
   EZ80_BUILTIN_BITREV8,
@@ -1724,6 +1730,11 @@ ez80_init_builtins (void)
   };
   for (int i = 0; i < EZ80_BUILTIN_MAX; i++)
     {
+      /* ez80-clang has no __builtin_bitreverse48 (CEdev's header falls back
+	 to libcrt), and programs may define one, as the toolchain's
+	 math_test example does.  Keep the name free.  */
+      if (i == EZ80_BUILTIN_BITREV48)
+	continue;
       tree fntype = build_function_type_list (types[i], types[i], NULL_TREE);
       tree decl = add_builtin_function (names[i], fntype, i, BUILT_IN_MD,
 					NULL, NULL_TREE);
@@ -1736,7 +1747,9 @@ ez80_init_builtins (void)
 static tree
 ez80_builtin_decl (unsigned code, bool)
 {
-  return code < EZ80_BUILTIN_MAX ? ez80_builtin_decls[code] : error_mark_node;
+  if (code >= EZ80_BUILTIN_MAX || !ez80_builtin_decls[code])
+    return error_mark_node;
+  return ez80_builtin_decls[code];
 }
 
 static rtx

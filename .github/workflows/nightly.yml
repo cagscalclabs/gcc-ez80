@@ -1,0 +1,256 @@
+name: Nightly
+
+# Builds ez80-gcc for Linux, macOS (Intel and Apple Silicon) and Windows,
+# builds every CEdev example with it, and publishes the archives as the
+# rolling `nightly` prerelease, like CE-Programming/toolchain and
+# CE-Programming/binutils-gdb do.
+#
+# Scheduled runs skip everything when `nightly` already points at the
+# current commit; a manual run always builds.  Only runs on main publish.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * *" # daily, 06:17 UTC
+
+permissions:
+  contents: read
+
+env:
+  GCC_GIT: https://github.com/gcc-mirror/gcc
+  CEDEV_VERSION: v15.0 # CEdev release the makefile patch and runtime target
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = schedule ]; then
+            tagged=$(gh api "repos/${{ github.repository }}/commits/nightly" --jq .sha 2>/dev/null || true)
+            if [ "$tagged" = "${{ github.sha }}" ]; then
+              echo "nightly is already at ${{ github.sha }}; nothing to do"
+              echo build=false >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo build=true >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runs-on: ubuntu-22.04 # oldest supported glibc, like CEdev
+            name: linux
+            shell: bash
+          - runs-on: macos-15-intel
+            name: macos-intel
+            shell: bash
+          - runs-on: macos-15
+            name: macos-arm
+            shell: bash
+          - runs-on: windows-latest
+            name: windows
+            shell: msys2 {0}
+    runs-on: ${{ matrix.runs-on }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      JOBS: 4
+      # gmp/mpfr/mpc are built in-tree and linked statically, and zstd is
+      # left out, so the binaries need nothing installed on the user's
+      # machine.
+      DOWNLOAD_PREREQS: 1
+      INSTALL_TARGET: install-strip-gcc
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - name: "[Windows] Keep LF line endings"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: "[Linux] Install dependencies"
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y flex m4
+
+      - name: "[Windows] Set up MSYS2"
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          cache: true
+          install: >-
+            mingw-w64-x86_64-toolchain
+            make
+            git
+            flex
+            bison
+            m4
+            patch
+            diffutils
+            texinfo
+            bzip2
+            tar
+
+      - name: Build ez80-gcc
+        run: |
+          case "${{ runner.os }}" in
+            Linux)
+              export CONFIGURE_EXTRA="--without-zstd"
+              export LDFLAGS="-static-libstdc++ -static-libgcc" ;;
+            macOS)
+              export CONFIGURE_EXTRA="--without-zstd" ;;
+            Windows)
+              git config --global core.longpaths true
+              export CONFIGURE_EXTRA="--without-zstd --disable-shared"
+              export LDFLAGS="-static -static-libgcc -static-libstdc++" ;;
+          esac
+          export WORK="$PWD/work" PREFIX="$PWD/work/install"
+          ./build.sh
+
+      - name: Check the binaries are self-contained
+        run: |
+          cc1=$(find work/install/libexec -name 'cc1*' -type f | head -1)
+          case "${{ runner.os }}" in
+            Linux)
+              ldd "$cc1"
+              if ldd "$cc1" | grep -E 'libgmp|libmpfr|libmpc|libzstd|libstdc\+\+'; then exit 1; fi ;;
+            macOS)
+              otool -L "$cc1"
+              if otool -L "$cc1" | tail -n +2 | grep -vE '^[[:space:]]*/(usr/lib|System)/'; then exit 1; fi
+              codesign -v "$cc1" ;;
+            Windows)
+              ldd "$cc1"
+              if ldd "$cc1" | grep -i mingw64; then exit 1; fi ;;
+          esac
+
+      - name: Smoke test
+        run: |
+          printf 'short s(short a, short b) { return a * b + 3; }\nint f(int a) { return a / 7; }\n' > smoke.c
+          work/install/bin/ez80-gcc -S -Os -mllvm -inline-threshold=100 smoke.c -o smoke.s
+          cat smoke.s
+          grep -q '^_s:' smoke.s && grep -q '^_f:' smoke.s
+          work/install/bin/ez80-gcc --version
+
+      - name: Save the install tree and GCC license/version files
+        run: |
+          mkdir -p dist/gcc-src/gcc
+          cp work/gcc-*/COPYING.RUNTIME dist/gcc-src/
+          cp work/gcc-*/gcc/BASE-VER dist/gcc-src/gcc/
+          git -C "$(ls -d work/gcc-*/ | head -1)" rev-parse HEAD > dist/gcc-src/REVISION
+          tar -C work -czf dist/install.tar.gz install
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ez80-gcc-${{ matrix.name }}
+          path: dist/
+
+  runtime:
+    # Builds libez80gcc.a (target code, the same for every host) with the
+    # Linux compiler, then every CEdev example with COMPILER=gcc.
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ez80-gcc-linux
+          path: dist
+
+      - name: Unpack ez80-gcc and CEdev ${{ env.CEDEV_VERSION }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/gcc" && tar -C "$RUNNER_TEMP/gcc" -xzf dist/install.tar.gz
+          gh release download "$CEDEV_VERSION" -R CE-Programming/toolchain -p CEdev-Linux.tar.gz -D "$RUNNER_TEMP"
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/CEdev-Linux.tar.gz"
+          chmod +x "$RUNNER_TEMP"/CEdev/bin/* "$RUNNER_TEMP"/CEdev/binutils/bin/*
+          echo "CEDEV=$RUNNER_TEMP/CEdev" >> "$GITHUB_ENV"
+          echo "EZ80_GCC=$RUNNER_TEMP/gcc/install/bin/ez80-gcc" >> "$GITHUB_ENV"
+
+      - name: Build libez80gcc.a
+        run: |
+          sh runtime/build.sh
+          cp "$RUNNER_TEMP/gcc/install/lib/ez80-gcc/libez80gcc.a" .
+
+      - name: Build every CEdev example with COMPILER=gcc
+        run: |
+          shim=$(scripts/cedev-shim.sh "$RUNNER_TEMP/shim")
+          export PATH="$shim:$CEDEV/bin:$CEDEV/binutils/bin:$PATH"
+          cp -R "$CEDEV/examples" "$RUNNER_TEMP/examples"
+          make -C "$RUNNER_TEMP/examples" -j4 gfx
+          make -C "$RUNNER_TEMP/examples" -j4 COMPILER=gcc EZ80_GCC="$EZ80_GCC"
+          echo "$(find "$RUNNER_TEMP/examples" -path '*/bin/*.8xp' | wc -l) programs built"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: libez80gcc
+          path: libez80gcc.a
+
+  nightly:
+    needs: [build, runtime]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: nightly-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+
+      - name: Package
+        run: |
+          for p in linux:tar.gz macos-intel:tar.gz macos-arm:tar.gz windows:zip; do
+            name=${p%%:*} ext=${p#*:}
+            a=artifacts/ez80-gcc-$name
+            mkdir -p "$a/x" && tar -C "$a/x" -xzf "$a/install.tar.gz"
+            scripts/package.sh "$a/x/install" artifacts/libez80gcc/libez80gcc.a \
+              "$a/gcc-src" "ez80-gcc_${name}_nightly.$ext"
+          done
+          ls -l ez80-gcc_*
+
+      - name: Publish the nightly release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gcc_ver=$(cat artifacts/ez80-gcc-linux/gcc-src/gcc/BASE-VER)
+          cat > notes.md <<EOF
+          Automated build of \`${GITHUB_SHA::7}\` on GCC $gcc_ver, $(date -u +'%Y-%m-%d %H:%M UTC').
+
+          Extract the archive for your system into the folder that contains your CEdev (v15 or newer) folder, then see \`CEdev/share/ez80-gcc/README.txt\`.
+
+          | System | Archive |
+          |---|---|
+          | Windows (x86-64) | \`ez80-gcc_windows_nightly.zip\` |
+          | macOS, Apple Silicon | \`ez80-gcc_macos-arm_nightly.tar.gz\` |
+          | macOS, Intel | \`ez80-gcc_macos-intel_nightly.tar.gz\` |
+          | Linux (x86-64, glibc 2.35+) | \`ez80-gcc_linux_nightly.tar.gz\` |
+
+          Experimental: C only, no debug info. Nightlies are replaced on every change to main.
+          EOF
+          gh release delete nightly --cleanup-tag --yes || true
+          gh release create nightly ez80-gcc_*_nightly.* \
+            --prerelease --title "Nightly build" --target "$GITHUB_SHA" --notes-file notes.md

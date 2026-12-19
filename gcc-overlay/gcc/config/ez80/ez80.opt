@@ -25,6 +25,10 @@ Use the __frameset/__frameset0 runtime helpers in prologues (default when optimi
 ; Warning options that only ez80-clang knows.  CEdev projects (and the
 ; toolchain's own tests) put them in CFLAGS, so accept and ignore them
 ; rather than fail the build.
+mllvm
+Target RejectNegative Separate Var(ez80_mllvm_arg)
+Accepted for ez80-clang compatibility (e.g. -mllvm -inline-threshold=100); ignored with a warning.
+
 Wimplicit-float-conversion
 C ObjC Ignore Warning
 Accepted for ez80-clang compatibility; does nothing.

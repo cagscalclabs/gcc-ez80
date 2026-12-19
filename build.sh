@@ -11,7 +11,12 @@
 #                libraries, if configure can't find them on its own.
 #                With Homebrew these are filled in automatically.
 #   DOWNLOAD_PREREQS=1  build gmp/mpfr/mpc in-tree instead
-#                (runs GCC's contrib/download_prerequisites).
+#                (runs GCC's contrib/download_prerequisites).  The
+#                release builds use this so the binaries are self-contained.
+#   GCC_GIT      GCC repository to clone   (default gcc.gnu.org; CI uses the
+#                GitHub mirror https://github.com/gcc-mirror/gcc)
+#   CONFIGURE_EXTRA  extra arguments for GCC's configure
+#   INSTALL_TARGET   install-gcc (default) or install-strip-gcc
 set -eu
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
@@ -21,6 +26,9 @@ SRC=$WORK/gcc-$GCC_VERSION
 BUILD=$WORK/build-$GCC_VERSION
 PREFIX=${PREFIX:-$WORK/install}
 JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
+GCC_GIT=${GCC_GIT:-https://gcc.gnu.org/git/gcc.git}
+CONFIGURE_EXTRA=${CONFIGURE_EXTRA:-}
+INSTALL_TARGET=${INSTALL_TARGET:-install-gcc}
 
 mkdir -p "$WORK"
 
@@ -28,7 +36,7 @@ mkdir -p "$WORK"
 if [ ! -d "$SRC" ]; then
   echo ">> fetching GCC $GCC_VERSION"
   git clone --depth 1 --branch "releases/gcc-$GCC_VERSION" \
-    https://gcc.gnu.org/git/gcc.git "$SRC"
+    "$GCC_GIT" "$SRC"
 fi
 
 # 2. Overlay the backend.  A symlink, so edits in gcc-overlay/ are picked
@@ -86,10 +94,10 @@ if [ ! -f Makefile ]; then
     --enable-languages=c \
     --disable-nls --disable-libssp --disable-multilib --disable-bootstrap \
     --disable-werror --without-headers --without-isl \
-    $LIBS
+    $LIBS $CONFIGURE_EXTRA
 fi
 echo ">> building (this takes a while the first time)"
 make -j"$JOBS" all-gcc
-make install-gcc
+make "$INSTALL_TARGET"
 echo
 echo "Installed: $PREFIX/bin/ez80-gcc"

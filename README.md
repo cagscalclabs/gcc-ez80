@@ -63,6 +63,20 @@ at 0.67x clang's cycles (`ops16`). One function is still slower:
 `dim1555`, 1.10x. clang proves that only the low 16 bits of some 24-bit
 math matter and uses its 16-bit helpers there.
 
+## Nightly builds
+
+The [`nightly` release](https://github.com/cagscalclabs/gcc-ez80/releases/tag/nightly)
+has prebuilt compilers for Windows, macOS (Apple Silicon and Intel) and Linux,
+rebuilt by [`.github/workflows/nightly.yml`](.github/workflows/nightly.yml)
+every night `main` has changed, or on demand from the Actions tab. Each
+archive is laid out like CEdev: extract it into the folder that contains your
+CEdev (v15+) folder, then follow `CEdev/share/ez80-gcc/README.txt` (apply the
+makefile patch below and build with `make COMPILER=gcc`). The binaries are
+self-contained (GMP/MPFR/MPC linked in) and include `libez80gcc.a`.
+
+Before publishing, CI builds every CEdev example with `COMPILER=gcc`.
+The emulator suites below aren't run in CI, because they need a calculator ROM.
+
 ## Building
 
 Needs a C++ compiler, GNU make, git, and the GMP/MPFR/MPC libraries
@@ -76,7 +90,8 @@ This clones GCC 16.2.0 into `work/`, links `gcc-overlay/gcc/config/ez80` into
 it, applies `patches/*.patch`, and installs the compiler to
 `work/install/bin/ez80-gcc`. Run it again after editing the backend for an
 incremental rebuild. See the top of `build.sh` for the settings (`PREFIX`,
-`JOBS`, `GCC_VERSION`, `DOWNLOAD_PREREQS=1`, ...).
+`JOBS`, `GCC_VERSION`, `DOWNLOAD_PREREQS=1`, ...). `scripts/package.sh`
+turns an install into a release archive.
 
 ## Using it with CEdev
 
@@ -97,7 +112,8 @@ EZ80_GCC = /path/to/ez80-gcc   # default: $(CEDEV)/bin/ez80-gcc
 With `COMPILER = gcc`, C files are compiled by ez80-gcc and LTO is turned off
 (it needs clang bitcode). C++ files, assembly, libraries and linking are
 unchanged. `CFLAGS` such as `-Oz`, `-Os` and `-O2` are passed through as-is.
-C defaults to `-std=gnu17`, like ez80-clang.
+C defaults to `-std=gnu17`, like ez80-clang. ez80-clang's `-mllvm <option>`
+is accepted and ignored with a warning, and so is `-g` (no debug info).
 
 Large `_BitInt` multiplication, division and float conversions call routines
 that CEdev's runtime doesn't have. `runtime/build.sh` builds them into `libez80gcc.a` next
@@ -214,7 +230,8 @@ other doesn't.
 - No nested functions and no debug info.
 - No Z80 (16-bit, non-ADL) code generation.
 - C only. No libgcc (CEdev's runtime is used, plus `runtime/`).
-- Only checked on macOS (Apple Silicon) as the build host.
+- Emulator test suites have only been run on macOS (Apple Silicon). The other
+  hosts are built and smoke-tested in CI.
 
 ## License
 
