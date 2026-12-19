@@ -29,11 +29,15 @@ such as `__int128`, trampolines and threads):
 
 | Compiler | Pass | Fail | Build error | Timeout |
 |---|---|---|---|---|
-| ez80-gcc | 1,553 | 7 | 20 | 21 |
+| ez80-gcc | 1,555 | 6 | 20 | 20 |
 | ez80-clang | 1,426 | 33 | 120 | 22 |
 
-No test fails with gcc that passes with clang; 127 pass with gcc only. All
-remaining gcc failures also fail with clang. Most build errors are things this
+No test fails with gcc that passes with clang; 129 pass with gcc only. At `-O2`, gcc passes 1,558 and fails the same 6. All
+remaining gcc failures also fail with clang, and none is a compiler bug.
+Five assume `int` is 32 bits or a power of two (`990628-1`, `pr27364`,
+`pr40668`, `pr48571-1`, and `pr81913`, where `~0xba64fc` is a 24-bit
+`unsigned int`). `pr35456` hits the TI-OS float compare (`__fcmp`,
+ROM 0x000274), which orders -0.0 below +0.0. Most build errors are things this
 target can't express: vector sizes that aren't a multiple of the 3-byte `int`,
 `__int128`, x86 inline asm.
 
@@ -48,7 +52,8 @@ and division. All pass at `-Os` and `-O2`. (ez80-clang does not support `_BitInt
 
 **Shards CE** (a full game, about 60 KB) built with ez80-gcc renders a
 byte-identical frame after its built-in benchmark (32 seeded map generations,
-32 renders):
+32 renders). This table was measured before the code-size work described
+below and has not been re-run since:
 
 | Build | Size | Map generation | Rendering |
 |---|---|---|---|
@@ -58,10 +63,17 @@ byte-identical frame after its built-in benchmark (32 seeded map generations,
 
 **Differential benchmark** (`harness/`): 13 functions, 3,900 randomised
 checks against the clang build, 0 mismatches at `-Os` and `-O2`. ez80-gcc
-used 40% fewer cycles overall at `-Os`. 16-bit compares, shifts and logic run
-at 0.67x clang's cycles (`ops16`). One function is still slower:
-`dim1555`, 1.10x. clang proves that only the low 16 bits of some 24-bit
-math matter and uses its 16-bit helpers there.
+used 41% fewer cycles overall at `-Os` (0.59x clang). 16-bit compares,
+shifts and logic run at 0.67x clang's cycles (`ops16`), and byte mixing
+with `mlt` at 0.23x (`mix8`). Two functions are still slower at `-Os`:
+`sum` (1.66x), because `i < n` keeps a signed up-counter there (at `-O2`
+the counted-loop form brings it to 0.78x), and `dim1555` (1.06x). In
+`dim1555`, clang proves that only the low 16 bits of some 24-bit math
+matter and uses its 16-bit helpers.
+
+**Code size, per function** (Shards CE's sources compiled without LTO, both
+at `-Oz`): ez80-gcc emits 58,976 bytes of code against ez80-clang's 67,232
+(12% smaller), and is smaller in every source file.
 
 ## Nightly builds
 
@@ -158,6 +170,10 @@ a power of two. The eZ80's word is 3 bytes, so `patches/` fixes those spots:
 | `expmed-bitfield-units.patch` | Bit-fields wider than a word in 8-byte (`long long`) containers |
 | `fold-bitfield-compare-pow2.patch` | Bit-field comparison folding with a 24-bit container |
 | `vect-generic-word-multiple.patch` | Generic vector lowering when the vector size isn't a multiple of 3 bytes |
+| `expmed-partial-word.patch` | Bit-field stores and loads whose last 3-byte word is partial (a 4-byte value split 3+1) use the mode of the remaining bytes, not a whole word (`pr60960`) |
+| `combine-partial-word-subreg.patch` | combine doesn't widen a store into a subreg that would run past the end of its register (`pr60960`) |
+| `expr-convert-known-range.patch` | Converting to `bool` (or another narrow unsigned type) skips the mask when the value is already known to fit, as with the 0/1 `int` that `&&` and `||` leave behind |
+| `explow-align-sp-down.patch` | Adds a `STACK_DYNAMIC_ALIGN_DOWN` target macro: `alloca` and VLAs subtract the size and then round SP down (`res 0,l` on eZ80) instead of padding the size and rounding the pointer up with a shift helper. The result stays aligned, and SP moves by a steady amount, which is what `pr64242` checks |
 
 ## Testing
 
@@ -216,6 +232,16 @@ other doesn't.
   results come straight from the carry flag.
 - **`_BitInt`.** Little-endian 32-bit limbs; multiply, divide and float
   conversions call `runtime/`.
+- **Code size tuning.** Branch lengths are measured from the emitted text
+  (an exact eZ80 instruction-size table), so `jr` is used wherever it
+  reaches. Other size work includes bit tests (`bit n,r`) for single-bit
+  conditions, `add hl,hl` for sign tests, and `mlt` for byte-by-byte
+  multiplies. Constant-size `memcpy`/`memset` and struct copies of
+  non-local objects use inline `ldir`. Runs of byte stores share A, and a
+  `float` result stays in A:UBC when the next operation is commutative.
+- **Counted loops** (`-O2` only). Innermost loops count down to zero
+  (`doloop_end`) instead of comparing an up-counter with the bound. This is
+  faster but slightly larger, so it is off when optimizing for size.
 - **Debug info.** None. `-g` (including CEdev's `make debug`) prints a
   warning and is otherwise ignored.
 - **Disabled GCC features.** Auto-vectorisation, store merging, and turning

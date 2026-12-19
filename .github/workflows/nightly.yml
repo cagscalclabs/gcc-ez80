@@ -116,10 +116,24 @@ jobs:
             Windows)
               git config --global core.longpaths true
               export CONFIGURE_EXTRA="--without-zstd --disable-shared"
+              # MSYS2's GCC 15+ defaults to C23, which breaks the
+              # in-tree GMP 6.3.0 configure probes.
+              export CFLAGS="-g -O2 -std=gnu17"
               export LDFLAGS="-static -static-libgcc -static-libstdc++" ;;
           esac
           export WORK="$PWD/work" PREFIX="$PWD/work/install"
           ./build.sh
+
+      - name: "[macOS] Ad-hoc sign the binaries"
+        if: runner.os == 'macOS'
+        # The arm64 linker signs automatically; the x86_64 one doesn't.
+        # Re-signing everything keeps both targets identical.
+        run: |
+          find work/install -type f -print0 | while IFS= read -r -d '' f; do
+            if file -b "$f" | grep -q '^Mach-O'; then
+              codesign -f -s - "$f"
+            fi
+          done
 
       - name: Check the binaries are self-contained
         run: |

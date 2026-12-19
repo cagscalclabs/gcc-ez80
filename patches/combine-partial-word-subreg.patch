@@ -1,0 +1,18 @@
+--- a/gcc/combine.cc
++++ b/gcc/combine.cc
+@@ -7058,7 +7058,14 @@
+ 				       GET_MODE (src)))
+       && (REG_P (dest)
+ 	  || (GET_CODE (dest) == SUBREG
+-	      && REG_P (SUBREG_REG (dest)))))
++	      && REG_P (SUBREG_REG (dest))
++	      /* The wider subreg must stay inside the register: with a
++		 word size that does not divide the mode size (3-byte words,
++		 4-byte values) the last word is partial, and a word-mode
++		 subreg of it would store past the value.  */
++	      && known_le (SUBREG_BYTE (dest)
++			   + GET_MODE_SIZE (GET_MODE (SUBREG_REG (src))),
++			   GET_MODE_SIZE (GET_MODE (SUBREG_REG (dest)))))))
+     {
+       SUBST (SET_DEST (x),
+ 	     gen_lowpart (GET_MODE (SUBREG_REG (src)),

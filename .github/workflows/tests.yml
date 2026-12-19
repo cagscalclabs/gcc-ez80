@@ -1,0 +1,258 @@
+name: Tests
+
+# On each OS: builds ez80-gcc for that OS, installs it into the matching
+# CEdev release, and runs every test the CE toolchain's own CI runs
+# (toolchain/test and CEdev/examples autotests, COMPRESSED=NO and YES)
+# with COMPILER=gcc.  Fails if any test fails to build or run.
+#
+# The autotester needs a TI-84 Plus CE ROM.  As in lwip-ce, it is fetched
+# encrypted from https://cagscalclabs.net/restricted/<AUTOTESTER_ROM>.enc
+# (`gpg --symmetric`, optionally gzipped first) and decrypted with:
+#   variable AUTOTESTER_ROM   name of the encrypted ROM on that origin
+#   secret   AES_ENCRYPT_KEY  its passphrase
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GCC_GIT: https://github.com/gcc-mirror/gcc
+  CEDEV_VERSION: v15.0 # CEdev release the makefile patch targets
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runs-on: ubuntu-22.04
+            shell: bash
+            cedev: CEdev-Linux.tar.gz
+          - runs-on: macos-15-intel
+            shell: bash
+            cedev: CEdev-macOS-intel.dmg
+          - runs-on: macos-15
+            shell: bash
+            cedev: CEdev-macOS-arm.dmg
+          - runs-on: windows-latest
+            shell: msys2 {0}
+            cedev: CEdev-Windows.zip
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      JOBS: 4
+      DOWNLOAD_PREREQS: 1
+      INSTALL_TARGET: install-strip-gcc
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check the ROM settings are available
+        shell: bash
+        env:
+          ROM_NAME: ${{ vars.AUTOTESTER_ROM }}
+          ROM_KEY: ${{ secrets.AES_ENCRYPT_KEY }}
+        run: |
+          if [ -z "$ROM_NAME" ] || [ -z "$ROM_KEY" ]; then
+            echo "::error::Set the AUTOTESTER_ROM variable and AES_ENCRYPT_KEY secret (see the top of tests.yml)."
+            exit 1
+          fi
+
+      - name: "[Windows] Keep LF line endings"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check out the CE toolchain tests (${{ env.CEDEV_VERSION }})
+        uses: actions/checkout@v7
+        with:
+          repository: CE-Programming/toolchain
+          ref: ${{ env.CEDEV_VERSION }}
+          path: toolchain
+          sparse-checkout: test
+          persist-credentials: false
+
+      - name: "[Linux] Install dependencies"
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y flex m4
+
+      - name: "[Windows] Set up MSYS2"
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          cache: true
+          install: >-
+            mingw-w64-x86_64-toolchain
+            make
+            git
+            flex
+            bison
+            m4
+            patch
+            diffutils
+            texinfo
+            bzip2
+            tar
+
+      - name: Build ez80-gcc
+        run: |
+          case "${{ runner.os }}" in
+            Linux)
+              export CONFIGURE_EXTRA="--without-zstd"
+              export LDFLAGS="-static-libstdc++ -static-libgcc" ;;
+            macOS)
+              export CONFIGURE_EXTRA="--without-zstd" ;;
+            Windows)
+              git config --global core.longpaths true
+              export CONFIGURE_EXTRA="--without-zstd --disable-shared"
+              # MSYS2's GCC 15+ defaults to C23, which breaks the
+              # in-tree GMP 6.3.0 configure probes.
+              export CFLAGS="-g -O2 -std=gnu17"
+              export LDFLAGS="-static -static-libgcc -static-libstdc++" ;;
+          esac
+          export WORK="$PWD/work" PREFIX="$PWD/work/install"
+          ./build.sh
+
+      - name: Download CEdev ${{ env.CEDEV_VERSION }} and clibs
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          gh release download "$CEDEV_VERSION" -R CE-Programming/toolchain -p "${{ matrix.cedev }}" -D "$RUNNER_TEMP"
+          case "${{ matrix.cedev }}" in
+            *.dmg)
+              hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/dmg" "$RUNNER_TEMP/${{ matrix.cedev }}"
+              cp -a "$RUNNER_TEMP/dmg/CEdev" .
+              hdiutil detach "$RUNNER_TEMP/dmg" ;;
+            *.tar.gz)
+              tar -xzf "$RUNNER_TEMP/${{ matrix.cedev }}" ;;
+          esac
+          chmod +x CEdev/bin/* CEdev/binutils/bin/*
+          gh release download "$CEDEV_VERSION" -R CE-Programming/libraries -p clibs.8xg -D "$RUNNER_TEMP"
+
+      - name: "[Windows] Download CEdev ${{ env.CEDEV_VERSION }} and clibs"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          gh release download $env:CEDEV_VERSION -R CE-Programming/toolchain -p "${{ matrix.cedev }}" -D $env:RUNNER_TEMP
+          Expand-Archive -Path "$env:RUNNER_TEMP\${{ matrix.cedev }}" -DestinationPath $env:GITHUB_WORKSPACE
+          gh release download $env:CEDEV_VERSION -R CE-Programming/libraries -p clibs.8xg -D $env:RUNNER_TEMP
+
+      - name: Install ez80-gcc into CEdev and set up COMPILER=gcc
+        run: |
+          export CEDEV="$PWD/CEdev" EZ80_GCC="$PWD/work/install/bin/ez80-gcc"
+          sh runtime/build.sh
+          gcc_src=$(ls -d work/gcc-*/ | head -1)
+          scripts/package.sh work/install work/install/lib/ez80-gcc/libez80gcc.a "$gcc_src" "$PWD/ez80-gcc.tar.gz"
+          tar -xzf ez80-gcc.tar.gz
+          (cd CEdev && patch -p1 < share/ez80-gcc/makefile.mk.patch)
+          ls -l CEdev/bin/ez80-gcc* CEdev/lib/ez80-gcc
+
+      # Same origin, retry/resume loop and decryption as lwip-ce's
+      # prepare-rom action and CEbox-action (gpg --symmetric, then gunzip if
+      # the plaintext is gzip).  Git Bash on Windows has curl, gpg and gzip.
+      - name: Download and decrypt the ROM
+        shell: bash
+        env:
+          ROM_NAME: ${{ vars.AUTOTESTER_ROM }}
+          ROM_KEY: ${{ secrets.AES_ENCRYPT_KEY }}
+        run: |
+          rom_url="https://cagscalclabs.net/restricted/$ROM_NAME.enc"
+          rom_enc="$RUNNER_TEMP/CE.rom.enc"
+          rom_partial="$rom_enc.part"
+          rom="$RUNNER_TEMP/CE.rom"
+
+          # Cloudflare occasionally closes this dynamic origin response after
+          # sending only part of the body. Preserve those bytes and request
+          # the remainder on the next attempt instead of restarting at zero.
+          for attempt in 1 2 3 4 5 6; do
+            set +e
+            curl -fL --show-error \
+              --connect-timeout 20 --max-time 120 \
+              --speed-limit 1024 --speed-time 30 \
+              --continue-at - --output "$rom_partial" "$rom_url"
+            curl_status=$?
+            set -e
+            if [ "$curl_status" -eq 0 ]; then
+              mv "$rom_partial" "$rom_enc"
+              chmod 600 "$rom_enc"
+              echo "Encrypted ROM downloaded ($(wc -c < "$rom_enc" | tr -d ' ') bytes)"
+              break
+            fi
+            if [ "$curl_status" -eq 33 ]; then
+              # The origin declined a ranged request; restart from zero.
+              : > "$rom_partial"
+            fi
+            if [ "$attempt" -eq 6 ]; then
+              echo "Encrypted ROM download failed after $attempt attempts (curl $curl_status)" >&2
+              exit "$curl_status"
+            fi
+            echo "ROM download attempt $attempt failed (curl $curl_status); resuming after backoff" >&2
+            sleep $((attempt * 3))
+          done
+          test -s "$rom_enc"
+
+          command -v gpg >/dev/null || brew install gnupg
+          umask 077
+          printf '%s' "$ROM_KEY" | gpg --batch --quiet --no-tty --pinentry-mode loopback \
+            --passphrase-fd 0 --decrypt --output "$rom.raw" "$rom_enc"
+          if [ "$(head -c 2 "$rom.raw" | od -An -tx1 | tr -d ' \n')" = 1f8b ]; then
+            gzip -dc "$rom.raw" > "$rom"
+            rm -f "$rom.raw"
+          else
+            mv "$rom.raw" "$rom"
+          fi
+          rm -f "$rom_enc"
+          test -s "$rom"
+          echo "ROM ready ($(wc -c < "$rom" | tr -d ' ') bytes)"
+
+      - name: Run the CE toolchain tests with COMPILER=gcc
+        if: runner.os != 'Windows'
+        shell: bash
+        run: >
+          python3 scripts/ci_tests.py --cedev CEdev --rom "$RUNNER_TEMP/CE.rom"
+          --libs "$RUNNER_TEMP/clibs.8xg" --work work/tests --jobs 4
+          toolchain/test CEdev/examples
+
+      # CEdev's makefile runs its recipes with cmd.exe on Windows, so make
+      # is run from PowerShell (as in the CE toolchain's CI), not MSYS2.
+      - name: "[Windows] Run the CE toolchain tests with COMPILER=gcc"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: >
+          python scripts/ci_tests.py --cedev CEdev --rom "$env:RUNNER_TEMP\CE.rom"
+          --libs "$env:RUNNER_TEMP\clibs.8xg" --work work/tests --jobs 4
+          toolchain/test CEdev/examples
+
+      - name: Remove the ROM
+        if: always()
+        shell: bash
+        run: |
+          for f in "$RUNNER_TEMP"/CE.rom "$RUNNER_TEMP"/CE.rom.*; do
+            [ -e "$f" ] || continue
+            if command -v shred >/dev/null; then shred -u "$f"; else rm -P "$f" 2>/dev/null || rm -f "$f"; fi
+          done
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-logs-${{ matrix.runs-on }}
+          path: work/tests/*/logs/
+          if-no-files-found: ignore

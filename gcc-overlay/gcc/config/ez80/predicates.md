@@ -54,11 +54,21 @@
   (and (match_operand 0 "register_operand")
        (not (match_operand 0 "ez80_sp_operand"))))
 
+(define_predicate "ez80_not_sp_nonmemory_operand"
+  (and (match_operand 0 "nonmemory_operand")
+       (not (match_operand 0 "ez80_sp_operand"))))
+
 (define_predicate "ez80_qi_cmp_operator"
   (match_code "eq,ne,ltu,geu,lt,ge"))
 
 (define_predicate "ez80_wide_cmp_operator"
   (match_code "eq,ne,ltu,geu,lt,ge"))
+
+;; PSImode branches also take x > 0 and x <= 0 (see ez80_output_cbranch).
+(define_predicate "ez80_psi_cmp_operator"
+  (ior (match_operand 0 "ez80_wide_cmp_operator")
+       (and (match_code "gt,le")
+	    (match_test "XEXP (op, 1) == const0_rtx"))))
 
 (define_predicate "ez80_small_shift_operand"
   (and (match_code "const_int")
@@ -68,6 +78,11 @@
 (define_predicate "ez80_low_mask_operand"
   (and (match_code "const_int")
        (match_test "(INTVAL (op) & 0xffffff) <= 0xffff")))
+
+(define_predicate "ez80_clear_low_mask_operand"
+  (and (match_code "const_int")
+       (match_test "(INTVAL (op) & 0xffff00) == 0xffff00
+		    && (INTVAL (op) & 0xff) != 0xff")))
 
 (define_predicate "ez80_byte_mask_operand"
   (and (match_code "const_int")

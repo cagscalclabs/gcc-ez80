@@ -1,0 +1,50 @@
+--- a/gcc/expmed.cc
++++ b/gcc/expmed.cc
+@@ -1108,10 +1108,22 @@
+ 				 value, value_mode, reverse);
+ 	  return true;
+ 	}
+-      op0 = simplify_gen_subreg (word_mode, op0, op0_mode.require (),
+-				 bitnum / BITS_PER_WORD * UNITS_PER_WORD);
++      /* When the word size does not divide the mode size (3-byte words
++	 and a 4-byte value, say), the last word is partial: a word-mode
++	 subreg of it would reach past the value, which reads and writes
++	 neighbouring memory once the value is spilled.  Use the integer
++	 mode of the bytes that remain instead.  */
++      poly_uint64 woff = bitnum / BITS_PER_WORD * UNITS_PER_WORD;
++      scalar_int_mode wmode = word_mode;
++      if (maybe_gt (woff + UNITS_PER_WORD,
++		    GET_MODE_SIZE (op0_mode.require ())))
++	{
++	  poly_uint64 rest = GET_MODE_SIZE (op0_mode.require ()) - woff;
++	  wmode = int_mode_for_size (rest * BITS_PER_UNIT, 0).require ();
++	}
++      op0 = simplify_gen_subreg (wmode, op0, op0_mode.require (), woff);
+       gcc_assert (op0);
+-      op0_mode = word_mode;
++      op0_mode = wmode;
+       bitnum %= BITS_PER_WORD;
+     }
+ 
+@@ -2101,9 +2113,18 @@
+ 	 force_subreg.  */
+       if (REG_P (op0) && HARD_REGISTER_P (op0))
+ 	op0 = copy_to_reg (op0);
+-      op0 = force_subreg (word_mode, op0, op0_mode.require (),
+-			  bitnum / BITS_PER_WORD * UNITS_PER_WORD);
+-      op0_mode = word_mode;
++      /* As in store_integral_bit_field: a partial last word is
++	 accessed in the integer mode of the bytes that remain.  */
++      poly_uint64 woff = bitnum / BITS_PER_WORD * UNITS_PER_WORD;
++      scalar_int_mode wmode = word_mode;
++      if (maybe_gt (woff + UNITS_PER_WORD,
++		    GET_MODE_SIZE (op0_mode.require ())))
++	{
++	  poly_uint64 rest = GET_MODE_SIZE (op0_mode.require ()) - woff;
++	  wmode = int_mode_for_size (rest * BITS_PER_UNIT, 0).require ();
++	}
++      op0 = force_subreg (wmode, op0, op0_mode.require (), woff);
++      op0_mode = wmode;
+       bitnum %= BITS_PER_WORD;
+     }
+ 

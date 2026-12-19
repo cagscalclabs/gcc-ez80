@@ -66,6 +66,9 @@
 #define STACK_BOUNDARY 8
 #define FUNCTION_BOUNDARY 8
 #define BIGGEST_ALIGNMENT 16
+/* SP has no alignment; alloca aligns it with "res 0,l" after subtracting.
+   STACK_DYNAMIC_OFFSET is 0 (no accumulated outgoing args).  */
+#define STACK_DYNAMIC_ALIGN_DOWN 1
 #define EMPTY_FIELD_BOUNDARY 8
 #define STRUCTURE_SIZE_BOUNDARY 8
 #define STRICT_ALIGNMENT 0
@@ -323,7 +326,7 @@ struct GTY(()) machine_function
 #define BOOL_ONLY_LSB_DEFINED 1
 
 #define ADJUST_INSN_LENGTH(INSN, LENGTH) \
-  ((LENGTH) += ez80_far_ix_length (INSN))
+  ((LENGTH) = ez80_adjust_insn_length (INSN, LENGTH))
 
 #define FINAL_PRESCAN_INSN(INSN, OPVEC, NOPERANDS) \
   ez80_final_prescan_insn (INSN, OPVEC, NOPERANDS)

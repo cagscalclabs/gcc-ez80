@@ -1,0 +1,72 @@
+diff --git a/gcc/defaults.h b/gcc/defaults.h
+index 6364216d9..20473b97a 100644
+--- a/gcc/defaults.h
++++ b/gcc/defaults.h
+@@ -808,6 +808,14 @@ see the files COPYING3 and COPYING.RUNTIME respectively.  If not, see
+ #define PUSH_ARGS_REVERSED 0
+ #endif
+ 
++/* Nonzero if dynamic stack allocations may align by rounding the stack
++   pointer down after subtracting the size, rather than padding the size
++   and rounding the result up.  The target must guarantee that
++   STACK_DYNAMIC_OFFSET is a multiple of every such alignment.  */
++#ifndef STACK_DYNAMIC_ALIGN_DOWN
++#define STACK_DYNAMIC_ALIGN_DOWN 0
++#endif
++
+ /* Default value for the alignment (in bits) a C conformant malloc has to
+    provide. This default is intended to be safe and always correct.  */
+ #ifndef MALLOC_ABI_ALIGNMENT
+diff --git a/gcc/explow.cc b/gcc/explow.cc
+index 2d228d199..22a0e9221 100644
+--- a/gcc/explow.cc
++++ b/gcc/explow.cc
+@@ -1499,7 +1499,20 @@ allocate_dynamic_stack_space (rtx size, unsigned size_align,
+ 	}
+     }
+ 
+-  get_dynamic_stack_size (&size, size_align, required_align, &stack_usage_size);
++  /* Align by rounding the stack pointer down after the allocation, so
++     the size needs no padding and the result no realignment.  */
++  unsigned known_align = REGNO_POINTER_ALIGN (VIRTUAL_STACK_DYNAMIC_REGNUM);
++  bool align_sp = (STACK_DYNAMIC_ALIGN_DOWN
++		   && STACK_GROWS_DOWNWARD
++		   && !flag_split_stack
++		   && !targetm.have_allocate_stack ()
++		   && required_align > MAX (known_align, BITS_PER_UNIT));
++
++  get_dynamic_stack_size (&size, size_align,
++			  align_sp ? BITS_PER_UNIT : required_align,
++			  &stack_usage_size);
++  if (align_sp && flag_stack_usage_info)
++    stack_usage_size += required_align / BITS_PER_UNIT - 1;
+ 
+   target = gen_reg_rtx (Pmode);
+ 
+@@ -1647,6 +1660,16 @@ allocate_dynamic_stack_space (rtx size, unsigned size_align,
+       else
+ 	anti_adjust_stack (size);
+ 
++      if (align_sp)
++	{
++	  rtx sp = expand_binop (Pmode, and_optab, stack_pointer_rtx,
++				 gen_int_mode (-(HOST_WIDE_INT)
++					       (required_align / BITS_PER_UNIT),
++					       Pmode),
++				 NULL_RTX, 1, OPTAB_LIB_WIDEN);
++	  emit_move_insn (stack_pointer_rtx, sp);
++	}
++
+       /* Even if size is constant, don't modify stack_pointer_delta.
+ 	 The constant size alloca should preserve
+ 	 crtl->preferred_stack_boundary alignment.  */
+@@ -1667,7 +1690,8 @@ allocate_dynamic_stack_space (rtx size, unsigned size_align,
+       target = final_target;
+     }
+ 
+-  target = align_dynamic_address (target, required_align);
++  if (!align_sp)
++    target = align_dynamic_address (target, required_align);
+ 
+   /* Now that we've committed to a return value, mark its alignment.  */
+   mark_reg_pointer (target, required_align);

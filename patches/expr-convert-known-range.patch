@@ -1,0 +1,27 @@
+diff --git a/gcc/expr.cc b/gcc/expr.cc
+index 7ca5dd84c..ab92f81e2 100644
+--- a/gcc/expr.cc
++++ b/gcc/expr.cc
+@@ -9895,6 +9895,22 @@ expand_expr_real_2 (const_sepops ops, rtx target, machine_mode tmode,
+   reduce_bit_field = (INTEGRAL_TYPE_P (type)
+ 		      && !type_has_mode_precision_p (type));
+ 
++  /* A conversion to a narrow unsigned type (such as _Bool) needs no
++     masking when the operand is already known to fit, e.g. the int 0/1
++     PHI that C's && and || leave behind.  */
++  if (reduce_bit_field
++      && TYPE_UNSIGNED (type)
++      && CONVERT_EXPR_CODE_P (code)
++      && TREE_CODE (treeop0) == SSA_NAME
++      && INTEGRAL_TYPE_P (TREE_TYPE (treeop0))
++      && TYPE_PRECISION (TREE_TYPE (treeop0)) > TYPE_PRECISION (type))
++    {
++      wide_int nz = get_nonzero_bits (treeop0);
++      if (wi::bit_and_not (nz, wi::mask (TYPE_PRECISION (type), false,
++					 nz.get_precision ())) == 0)
++	reduce_bit_field = false;
++    }
++
+   if (reduce_bit_field
+       && (modifier == EXPAND_STACK_PARM
+ 	  || (target && GET_MODE (target) != mode)))

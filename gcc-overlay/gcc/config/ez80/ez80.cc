@@ -196,7 +196,7 @@ ez80_base_reg_ok_p (rtx reg, bool strict, bool with_disp)
   return false;
 }
 
-static bool
+bool
 ez80_absolute_address_p (rtx x)
 {
   return (GET_CODE (x) == SYMBOL_REF || GET_CODE (x) == LABEL_REF
@@ -885,6 +885,8 @@ ez80_output_addpsi (rtx_insn *, rtx *ops)
     case 7:
       /* IY = IX/IY + any constant, without touching HL (frame addresses
 	 beyond the 8-bit displacement range while HL is live).  */
+      if (REGNO (ops[1]) == EZ80_IY)
+	return "push\tde\n\tld\tde, %2\n\tadd\tiy, de\n\tpop\tde";
       return "lea\tiy, %1 + 0\n\tpush\tde\n\tld\tde, %2\n\tadd\tiy, de\n\tpop\tde";
     case 8:
       if (REGNO (ops[0]) == EZ80_DE)
@@ -953,9 +955,9 @@ ez80_load_abc (rtx x)
       emit_move_insn (a, gen_int_mode ((v >> 24) & 0xff, QImode));
       return;
     }
-  x = force_reg (SImode, x);
-  emit_move_insn (bc, simplify_gen_subreg (PSImode, x, SImode, 0));
-  emit_move_insn (a, simplify_gen_subreg (QImode, x, SImode, 3));
+  if (!MEM_P (x) && !REG_P (x))
+    x = force_reg (SImode, x);
+  emit_insn (gen_ez80_load_abcsi (x));
 }
 
 /* Store A:UBC into SImode or SFmode register DEST.  */
@@ -976,8 +978,9 @@ ez80_load_abc_sf (rtx x)
       ez80_load_abc (x);
       return;
     }
-  x = force_reg (SFmode, x);
-  ez80_load_abc (gen_lowpart (SImode, x));
+  if (!MEM_P (x) && !REG_P (x))
+    x = force_reg (SFmode, x);
+  emit_insn (gen_ez80_load_abcsf (x));
 }
 
 /* Expand OP0 = OP1 <op> OP2 for a 64-bit helper that takes OP1 in
@@ -1117,6 +1120,9 @@ ez80_expand_cbranch_wide (machine_mode mode, rtx *ops)
 /* Output the compare-and-branch built by ez80_expand_cbranch_wide.
    CMP is the comparison, B the second operand (a stack MEM, const0_rtx,
    or NULL when it is in fixed registers), LABEL the target.  */
+/* Defined with the length measurement code below.  */
+bool ez80_branch_short_p (rtx_insn *);
+
 const char *
 ez80_output_cbranch_wide (rtx_insn *insn, rtx cmp, rtx b, rtx label,
 			  machine_mode mode)
@@ -1159,7 +1165,7 @@ ez80_output_cbranch_wide (rtx_insn *insn, rtx cmp, rtx b, rtx label,
     default:  gcc_unreachable ();
     }
   char buf[32];
-  bool jr = get_attr_length (insn) <= 12 && !sgn;
+  bool jr = ez80_branch_short_p (insn) && !sgn;
   snprintf (buf, sizeof buf, "%s\t%s, %%l1", jr ? "jr" : "jp", cc);
   output_asm_insn (buf, p);
   return "";
@@ -1169,7 +1175,7 @@ const char *
 ez80_output_cbranchsi (rtx_insn *insn, rtx *ops)
 {
   enum rtx_code code = GET_CODE (ops[0]);
-  bool short_ok = get_attr_length (insn) == 12;
+  bool short_ok = ez80_branch_short_p (insn);
   bool sgn = (code == LT || code == GE);
   output_asm_insn (sgn ? "call\t__lcmps" : "call\t__lcmpu", ops);
   const char *cc;
@@ -1197,7 +1203,7 @@ ez80_branch_len (rtx_insn *insn, rtx)
 
 /* Output a conditional branch that has a short form only for
    Z/NZ/C/NC.  */
-static const char *
+const char *
 ez80_branch_template (const char *cc, bool short_ok)
 {
   static char buf[32];
@@ -1212,11 +1218,19 @@ ez80_output_cbranch (rtx_insn *insn, rtx *ops, machine_mode mode)
 {
   enum rtx_code code = GET_CODE (ops[0]);
   bool zero = CONST_INT_P (ops[2]) && INTVAL (ops[2]) == 0;
-  int len = get_attr_length (insn);
-  bool short_ok = (mode == PSImode ? len == 12 : len == 10);
+  bool short_ok = ez80_branch_short_p (insn);
 
   if (mode == PSImode)
     {
+      bool hl_dead = GET_CODE (PATTERN (insn)) == PARALLEL;
+      if (zero && (code == LT || code == GE))
+	{
+	  /* The sign is bit 23: ADD HL,HL moves it into carry, and JR C/NC
+	     is shorter than JP M/P after a full test.  */
+	  output_asm_insn (hl_dead ? "add\thl, hl"
+			   : "push\thl\n\tadd\thl, hl\n\tpop\thl", ops);
+	  return ez80_branch_template (code == LT ? "c" : "nc", short_ok);
+	}
       if (zero)
 	{
 	  output_asm_insn ("add\thl, bc", ops);
@@ -1227,11 +1241,32 @@ ez80_output_cbranch (rtx_insn *insn, rtx *ops, machine_mode mode)
 	{
 	  output_asm_insn ("or\ta, a", ops);
 	  output_asm_insn ("sbc\thl, %2", ops);
-	  output_asm_insn ("add\thl, %2", ops);
+	  /* *cbranchpsi4_hl_dead: HL dies, so it needn't be restored.  */
+	  if (!hl_dead)
+	    output_asm_insn ("add\thl, %2", ops);
+	}
+      /* x > 0 and x <= 0: S and Z of the full test.  The JR comes last
+	 so its displacement is the one the length attribute measured.  */
+      if (code == GT)
+	{
+	  output_asm_insn ("jr\tz, $+6", ops);
+	  return ez80_branch_template ("p", false);
+	}
+      if (code == LE)
+	{
+	  output_asm_insn (ez80_branch_template ("m", false), ops);
+	  return ez80_branch_template ("z", short_ok);
 	}
     }
   else
     {
+      /* A byte's sign: BIT 7,A and a JR are 2 bytes shorter than
+	 OR A,A and JP M/P.  */
+      if (zero && (code == LT || code == GE) && short_ok)
+	{
+	  output_asm_insn ("bit\t7, a", ops);
+	  return ez80_branch_template (code == LT ? "nz" : "z", true);
+	}
       if (zero)
 	output_asm_insn ("or\ta, a", ops);
       else
@@ -1257,13 +1292,126 @@ ez80_output_cbranch (rtx_insn *insn, rtx *ops, machine_mode mode)
     }
 }
 
+/* True if block MEM is (or may be) a local: its address uses the frame,
+   or its MEM_EXPR is an automatic variable of this function.  */
+bool
+ez80_frame_mem_p (rtx mem)
+{
+  subrtx_iterator::array_type array;
+  FOR_EACH_SUBRTX (iter, array, XEXP (mem, 0), ALL)
+    if (REG_P (*iter)
+	&& (VIRTUAL_REGISTER_P (*iter)
+	    || REGNO (*iter) == EZ80_FP || REGNO (*iter) == EZ80_IX
+	    || REGNO (*iter) == EZ80_AP || REGNO (*iter) == EZ80_SP))
+      return true;
+  tree expr = MEM_EXPR (mem);
+  if (!expr)
+    return false;
+  tree base = get_base_address (expr);
+  return base && DECL_P (base) && auto_var_in_fn_p (base, current_function_decl);
+}
+
+/* Counted loops (doloop_end) are faster but larger: innermost loops of
+   functions optimized for speed only.  */
+static bool
+ez80_can_use_doloop_p (const widest_int &iterations,
+		       const widest_int &iterations_max,
+		       unsigned int loop_depth, bool entered_at_top)
+{
+  if (optimize_function_for_size_p (cfun))
+    return false;
+  return can_use_doloop_if_innermost (iterations, iterations_max,
+				      loop_depth, entered_at_top);
+}
+
+/* True if A is known to hold the byte N just before INSN: walking back
+   in the block, only stores of A are skipped until LD A,N (or XOR A,A for
+   zero) is found.  */
+bool
+ez80_a_holds_const_p (rtx_insn *insn, HOST_WIDE_INT n)
+{
+  rtx a = gen_rtx_REG (QImode, EZ80_A);
+  n = trunc_int_for_mode (n, QImode);
+  for (rtx_insn *p = PREV_INSN (insn); p; p = PREV_INSN (p))
+    {
+      if (NOTE_P (p) || DEBUG_INSN_P (p))
+	continue;
+      if (!NONJUMP_INSN_P (p))
+	return false;
+      rtx set = single_set (p);
+      if (!set || GET_CODE (PATTERN (p)) != SET)
+	return false;
+      rtx d = SET_DEST (set), src = SET_SRC (set);
+      if (MEM_P (d) && rtx_equal_p (src, a)
+	  && !reg_overlap_mentioned_p (a, XEXP (d, 0)))
+	continue;
+      if (REG_P (d) && REGNO (d) == EZ80_A)
+	return CONST_INT_P (src)
+	       && trunc_int_for_mode (INTVAL (src), QImode) == n;
+      return false;
+    }
+  return false;
+}
+
+/* A mask the *cbranch_andpsi pattern can test: nonzero, and all in the
+   low byte or all in the middle byte.  */
+bool
+ez80_low_byte_mask_p (HOST_WIDE_INT m)
+{
+  m &= 0xffffff;
+  return m != 0 && ((m & ~(HOST_WIDE_INT) 0xff) == 0
+		    || (m & ~(HOST_WIDE_INT) 0xff00) == 0);
+}
+
+/* Output a branch on bits of a value: OPS[0] is EQ/NE of
+   (and X MASK) or (zero_extract X 1 POS) against zero, OPS[1] is X, OPS[2]
+   MASK or POS, OPS[3] the label.  One bit is BIT n,x; several bits of one
+   byte are AND A,m (the patterns clobber A or know it is dead).  */
+const char *
+ez80_output_bit_branch (rtx_insn *insn, rtx *ops)
+{
+  rtx test = XEXP (ops[0], 0);
+  rtx x = ops[1];
+  HOST_WIDE_INT m = GET_CODE (test) == ZERO_EXTRACT
+		    ? HOST_WIDE_INT_1 << INTVAL (ops[2])
+		    : INTVAL (ops[2]);
+  bool wide = GET_MODE (x) != QImode;
+  bool high = false;
+  m &= wide ? 0xffff : 0xff;
+  if (wide && (m & 0xff) == 0)
+    {
+      high = true;
+      m >>= 8;
+    }
+  int bit = exact_log2 (m);
+  char buf[48];
+  const char *byte = !wide ? "%1" : high ? "%H1" : "%L1";
+  if (bit >= 0)
+    {
+      snprintf (buf, sizeof buf, "bit\t%d, %s", bit, byte);
+      output_asm_insn (buf, ops);
+    }
+  else
+    {
+      if (wide || !REG_P (x) || REGNO (x) != EZ80_A)
+	{
+	  snprintf (buf, sizeof buf, "ld\ta, %s", byte);
+	  output_asm_insn (buf, ops);
+	}
+      snprintf (buf, sizeof buf, "and\ta, %d", (int) m);
+      output_asm_insn (buf, ops);
+    }
+  return ez80_branch_template (GET_CODE (ops[0]) == EQ ? "z" : "nz",
+			       ez80_branch_short_p (insn));
+}
+
 /* Output a 16-bit compare-and-branch through A (see *cbranchhi4).  */
 const char *
 ez80_output_cbranchhi (rtx_insn *insn, rtx *ops)
 {
   enum rtx_code code = GET_CODE (ops[0]);
   bool zero = CONST_INT_P (ops[2]) && (INTVAL (ops[2]) & 0xffff) == 0;
-  bool short_ok = get_attr_length (insn) == 12;
+  bool short_ok = ez80_branch_short_p (insn);
 
   if (code == EQ || code == NE)
     {
@@ -1364,7 +1512,7 @@ ez80_hi_inline_shift_p (enum rtx_code code, rtx count)
 const char *
 ez80_output_jump (rtx_insn *insn, rtx)
 {
-  return get_attr_length (insn) == 2 ? "jr\t%l0" : "jp\t%l0";
+  return ez80_branch_short_p (insn) ? "jr\t%l0" : "jp\t%l0";
 }
 
 /* Canonicalize a comparison into one of EQ/NE/LTU/GEU/LT/GE with the
@@ -1381,7 +1529,9 @@ ez80_expand_cbranch (machine_mode mode, rtx *ops)
       code = swap_condition (code);
     }
 
-  if (code == GT || code == LE || code == GTU || code == LEU)
+  if (mode == PSImode && (code == GT || code == LE) && b == const0_rtx)
+    ;
+  else if (code == GT || code == LE || code == GTU || code == LEU)
     {
       bool done = false;
       if (CONST_INT_P (b))
@@ -1526,6 +1676,363 @@ ez80_far_ix_length (rtx_insn *insn)
 	}
     }
   return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Exact instruction lengths.
+
+   Length attributes written by hand were 30% too long on average, which
+   made branch shortening turn hundreds of JRs into JPs.  Instead, the
+   length of an insn is measured: its output template is printed to a
+   scratch file and each instruction is sized by ez80_asm_line_length.
+   Branch patterns' "length" attribute only says whether the target is in
+   JR range (2) or not (4).  Branch shortening measures a forward
+   branch from the end of the insn and a backward one from its start, so
+   the window is -116..127: the JR is the insn's last instruction, or
+   inside it after at most 10 bytes of compare code; ADJUST_INSN_LENGTH turns that into the exact
+   length of the form chosen, and the output routines ask
+   ez80_branch_short_p which form branch shortening settled on.  */
+
+/* Classify one operand (spaces removed, lower case).  */
+enum ez80_opk { OK_R8, OK_X8, OK_RP, OK_XR, OK_IHL, OK_IRR, OK_ISP, OK_IXR,
+		OK_IXD, OK_INN, OK_XD, OK_SYS, OK_IMM };
+
+static enum ez80_opk
+ez80_operand_kind (const char *o)
+{
+  static const char *const r8[] = { "a", "b", "c", "d", "e", "h", "l" };
+  for (const char *r : r8)
+    if (!strcmp (o, r))
+      return OK_R8;
+  if (!strcmp (o, "ixh") || !strcmp (o, "ixl") || !strcmp (o, "iyh")
+      || !strcmp (o, "iyl"))
+    return OK_X8;
+  if (!strcmp (o, "bc") || !strcmp (o, "de") || !strcmp (o, "hl")
+      || !strcmp (o, "sp"))
+    return OK_RP;
+  if (!strcmp (o, "ix") || !strcmp (o, "iy"))
+    return OK_XR;
+  if (!strcmp (o, "(hl)"))
+    return OK_IHL;
+  if (!strcmp (o, "(bc)") || !strcmp (o, "(de)"))
+    return OK_IRR;
+  if (!strcmp (o, "(sp)"))
+    return OK_ISP;
+  if (!strcmp (o, "(ix)") || !strcmp (o, "(iy)"))
+    return OK_IXR;
+  size_t n = strlen (o);
+  if (o[0] == '(' && n > 1 && o[n - 1] == ')')
+    {
+      if ((!strncmp (o, "(ix", 3) || !strncmp (o, "(iy", 3))
+	  && (o[3] == '+' || o[3] == '-'))
+	return OK_IXD;
+      return OK_INN;
+    }
+  if ((!strncmp (o, "ix", 2) || !strncmp (o, "iy", 2))
+      && (o[2] == '+' || o[2] == '-'))
+    return OK_XD;
+  if (!strcmp (o, "i") || !strcmp (o, "r") || !strcmp (o, "mb"))
+    return OK_SYS;
+  return OK_IMM;
+}
+
+static bool
+ez80_word_in (const char *w, const char *const *list, size_t n)
+{
+  for (size_t i = 0; i < n; i++)
+    if (!strcmp (w, list[i]))
+      return true;
+  return false;
+}
+#define EZ80_IN(W, L) ez80_word_in ((W), (L), ARRAY_SIZE (L))
+
+/* Bytes of one assembly line in ADL mode: 0 for blank lines, labels and
+   comments, -1 if it is not an instruction this function knows.  */
+static int
+ez80_asm_line_length (const char *line)
+{
+  char buf[128];
+  size_t n = 0;
+  for (const char *p = line; *p && *p != ';' && n + 1 < sizeof buf; p++)
+    if (!ISSPACE (*p) || (n && buf[n - 1] != ' '))
+      buf[n++] = ISSPACE (*p) ? ' ' : TOLOWER (*p);
+  while (n && buf[n - 1] == ' ')
+    n--;
+  buf[n] = 0;
+  if (!n || buf[n - 1] == ':')
+    return 0;
+
+  /* Mnemonic, optional .suffix, operands.  */
+  char mn[16], suf[8] = "";
+  size_t i = 0, j = 0;
+  while (buf[i] && buf[i] != ' ' && buf[i] != '.' && j + 1 < sizeof mn)
+    mn[j++] = buf[i++];
+  mn[j] = 0;
+  if (buf[i] == '.')
+    {
+      i++;
+      j = 0;
+      while (buf[i] && buf[i] != ' ' && j + 1 < sizeof suf)
+	suf[j++] = buf[i++];
+      suf[j] = 0;
+    }
+  char ops[2][64] = { "", "" };
+  int nops = 0;
+  if (buf[i] == ' ')
+    {
+      i++;
+      j = 0;
+      nops = 1;
+      for (; buf[i]; i++)
+	{
+	  if (buf[i] == ',')
+	    {
+	      if (nops == 2)
+		return -1;
+	      ops[0][j] = 0;
+	      nops = 2;
+	      j = 0;
+	      continue;
+	    }
+	  if (buf[i] != ' ' && j + 1 < sizeof ops[0])
+	    ops[nops - 1][j++] = buf[i];
+	}
+      ops[nops - 1][j] = 0;
+    }
+  int pre = suf[0] ? 1 : 0;
+  int imm = (!strcmp (suf, "sis") || !strcmp (suf, "lis") || !strcmp (suf, "s"))
+	    ? 2 : 3;
+  enum ez80_opk k0 = nops >= 1 ? ez80_operand_kind (ops[0]) : OK_IMM;
+  enum ez80_opk k1 = nops >= 2 ? ez80_operand_kind (ops[1]) : OK_IMM;
+  enum ez80_opk last = nops == 2 ? k1 : k0;
+
+  static const char *const one[] = { "nop", "rla", "rra", "rlca", "rrca",
+    "cpl", "ccf", "scf", "daa", "exx", "di", "ei", "halt" };
+  static const char *const ed2[] = { "neg", "rld", "rrd", "ldi", "ldir",
+    "ldd", "lddr", "cpi", "cpir", "cpd", "cpdr", "reti", "retn", "slp",
+    "stmix", "rsmix", "ini", "inir", "ind", "indr", "outi", "otir", "outd",
+    "otdr", "mlt" };
+  static const char *const cb[] = { "rlc", "rrc", "rl", "rr", "sla", "sra",
+    "srl", "bit", "set", "res" };
+  static const char *const alu[] = { "add", "adc", "sub", "sbc", "and",
+    "xor", "or", "cp", "tst" };
+
+  if (nops == 0 && EZ80_IN (mn, one))
+    return pre + 1;
+  if (EZ80_IN (mn, ed2))
+    return pre + 2;
+  if (!strcmp (mn, "ret") || !strcmp (mn, "rst"))
+    return pre + 1;
+  if (!strcmp (mn, "jr") || !strcmp (mn, "djnz"))
+    return pre + 2;
+  if (!strcmp (mn, "im"))
+    return 2;
+  if (!strcmp (mn, "jp") || !strcmp (mn, "call"))
+    {
+      if (last == OK_IHL)
+	return pre + 1;
+      if (last == OK_IXR)
+	return pre + 2;
+      return pre + 1 + imm;
+    }
+  if (!strcmp (mn, "push") || !strcmp (mn, "pop"))
+    return pre + (k0 == OK_XR ? 2 : 1);
+  if (!strcmp (mn, "ex"))
+    {
+      if (!strcmp (ops[0], "de") || !strncmp (ops[0], "af", 2))
+	return 1;
+      if (k0 == OK_ISP)
+	return pre + (k1 == OK_XR ? 2 : 1);
+      return -1;
+    }
+  if (!strcmp (mn, "inc") || !strcmp (mn, "dec"))
+    switch (k0)
+      {
+      case OK_R8: case OK_RP: case OK_IHL: return pre + 1;
+      case OK_X8: case OK_XR: return pre + 2;
+      case OK_IXD: return pre + 3;
+      default: return -1;
+      }
+  if (!strcmp (mn, "lea") || !strcmp (mn, "pea"))
+    return pre + 3;
+  if (EZ80_IN (mn, cb))
+    switch (last)
+      {
+      case OK_R8: case OK_IHL: return pre + 2;
+      case OK_IXD: return pre + 4;
+      default: return -1;
+      }
+  if (EZ80_IN (mn, alu))
+    {
+      if (nops == 2 && !strcmp (ops[0], "hl") && k1 == OK_RP
+	  && (!strcmp (mn, "add") || !strcmp (mn, "adc")
+	      || !strcmp (mn, "sbc")))
+	return pre + (!strcmp (mn, "add") ? 1 : 2);
+      if (nops == 2 && !strcmp (mn, "add") && k0 == OK_XR)
+	return pre + 2;
+      int base = !strcmp (mn, "tst") ? 1 : 0;
+      switch (last)
+	{
+	case OK_R8: case OK_IHL: return pre + base + 1;
+	case OK_X8: case OK_IMM: return pre + base + 2;
+	case OK_IXD: return pre + base + 3;
+	default: return -1;
+	}
+    }
+  if (!strcmp (mn, "ld") && nops == 2)
+    {
+      bool d8 = k0 == OK_R8 || k0 == OK_X8, s8 = k1 == OK_R8 || k1 == OK_X8;
+      bool dw = k0 == OK_RP || k0 == OK_XR, sw = k1 == OK_RP || k1 == OK_XR;
+      if (d8 && s8)
+	return pre + ((k0 == OK_X8 || k1 == OK_X8) ? 2 : 1);
+      if (d8 && k1 == OK_IMM)
+	return pre + (k0 == OK_X8 ? 3 : 2);
+      if ((k0 == OK_R8 && k1 == OK_IHL) || (k0 == OK_IHL && k1 == OK_R8))
+	return pre + 1;
+      if (k0 == OK_IHL && k1 == OK_IMM)
+	return pre + 2;
+      if ((k0 == OK_R8 && k1 == OK_IRR) || (k0 == OK_IRR && k1 == OK_R8))
+	return pre + 1;
+      if ((k0 == OK_R8 && k1 == OK_IXD) || (k0 == OK_IXD && k1 == OK_R8))
+	return pre + 3;
+      if (k0 == OK_IXD && k1 == OK_IMM)
+	return pre + 4;
+      if ((k0 == OK_R8 && k1 == OK_INN) || (k0 == OK_INN && k1 == OK_R8))
+	return pre + 1 + imm;
+      if (k0 == OK_SYS || k1 == OK_SYS)
+	return 2;
+      if (dw && k1 == OK_IMM)
+	return pre + (k0 == OK_XR ? 2 : 1) + imm;
+      if (dw && k1 == OK_INN)
+	return pre + (!strcmp (ops[0], "hl") ? 1 : 2) + imm;
+      if (k0 == OK_INN && sw)
+	return pre + (!strcmp (ops[1], "hl") ? 1 : 2) + imm;
+      if (!strcmp (ops[0], "sp") && sw)
+	return pre + (k1 == OK_XR ? 2 : 1);
+      if ((dw && k1 == OK_IXD) || (k0 == OK_IXD && sw))
+	return pre + 3;
+      if ((dw && k1 == OK_IHL) || (k0 == OK_IHL && sw))
+	return pre + 2;
+      return -1;
+    }
+  if (!strcmp (mn, "in0") || !strcmp (mn, "out0"))
+    return 3;
+  if (!strcmp (mn, "in") || !strcmp (mn, "out"))
+    return 2;
+  return -1;
+}
+
+/* Total bytes of the instructions in TEXT, or -1.  */
+static int
+ez80_asm_text_length (const char *text, size_t len)
+{
+  int total = 0;
+  size_t start = 0;
+  for (size_t i = 0; i <= len; i++)
+    if (i == len || text[i] == '\n')
+      {
+	char line[160];
+	size_t n = MIN (i - start, sizeof line - 1);
+	memcpy (line, text + start, n);
+	line[n] = 0;
+	int l = ez80_asm_line_length (line);
+	if (l < 0)
+	  return -1;
+	total += l;
+	start = i + 1;
+      }
+  return total;
+}
+
+/* -1: decide from the insn's length; 0/1: force the long/short branch form
+   (while measuring).  */
+static int ez80_force_short = -1;
+static FILE *ez80_measure_file;
+
+/* Bytes INSN's output template produces, with a branch in its short form
+   if SHORT_P, or -1 if they can't be counted.  Does not include the far
+   frame access code added around the insn.  */
+static int
+ez80_measure_insn (rtx_insn *insn, bool short_p)
+{
+  int code = recog_memoized (insn);
+  if (code < 0 || asm_noperands (PATTERN (insn)) >= 0)
+    return -1;
+  if (!ez80_measure_file && !(ez80_measure_file = tmpfile ()))
+    return -1;
+
+  recog_data_d saved_recog = recog_data;
+  int saved_alt = which_alternative;
+  FILE *saved_out = asm_out_file;
+  int saved_force = ez80_force_short;
+  int saved_print = flag_print_asm_name;
+  int saved_verbose = flag_verbose_asm;
+
+  int result = -1;
+  extract_insn (insn);
+  if (constrain_operands (reload_completed, get_enabled_alternatives (insn)))
+    {
+      asm_out_file = ez80_measure_file;
+      ez80_force_short = short_p;
+      flag_print_asm_name = 0;
+      flag_verbose_asm = 0;
+      rewind (asm_out_file);
+      const char *templ = get_insn_template (code, insn);
+      if (templ && templ[0])
+	output_asm_insn (templ, recog_data.operand);
+      fflush (asm_out_file);
+      long size = ftell (asm_out_file);
+      if (size >= 0 && size < 4096)
+	{
+	  char text[4096];
+	  rewind (asm_out_file);
+	  if (fread (text, 1, size, asm_out_file) == (size_t) size)
+	    result = ez80_asm_text_length (text, size);
+	}
+    }
+
+  asm_out_file = saved_out;
+  ez80_force_short = saved_force;
+  flag_print_asm_name = saved_print;
+  flag_verbose_asm = saved_verbose;
+  recog_data = saved_recog;
+  which_alternative = saved_alt;
+  return result;
+}
+
+static bool
+ez80_branch_length_attr_p (rtx_insn *insn)
+{
+  return JUMP_P (insn) && insn_variable_length_p (insn);
+}
+
+/* ADJUST_INSN_LENGTH.  LENGTH is the attribute value: for a branch, 2 if
+   its target is in JR range and 4 if not.  */
+int
+ez80_adjust_insn_length (rtx_insn *insn, int length)
+{
+  int extra = ez80_far_ix_length (insn);
+  if (!INSN_P (insn) || ez80_force_short >= 0)
+    return length + extra;
+  bool branch = ez80_branch_length_attr_p (insn);
+  int m = ez80_measure_insn (insn, branch && length == 2);
+  if (m < 0)
+    /* Unknown output: keep the attribute (always the long form for a
+       branch, so ez80_branch_short_p agrees).  */
+    return (branch ? 32 : length) + extra;
+  return m + extra;
+}
+
+/* Whether branch INSN uses its short (JR) form.  */
+bool
+ez80_branch_short_p (rtx_insn *insn)
+{
+  if (ez80_force_short >= 0)
+    return ez80_force_short;
+  int short_len = ez80_measure_insn (insn, true);
+  if (short_len < 0)
+    return false;
+  return get_attr_length (insn) == short_len + ez80_far_ix_length (insn);
 }
 
 void
@@ -2003,6 +2510,8 @@ ez80_cannot_substitute_mem_equiv_p (rtx mem)
 #undef  TARGET_C_MODE_FOR_FLOATING_TYPE
 #define TARGET_C_MODE_FOR_FLOATING_TYPE ez80_c_mode_for_floating_type
 #undef  TARGET_HARD_REGNO_NREGS
+#undef TARGET_CAN_USE_DOLOOP_P
+#define TARGET_CAN_USE_DOLOOP_P ez80_can_use_doloop_p
 #define TARGET_HARD_REGNO_NREGS ez80_hard_regno_nregs
 #undef  TARGET_HARD_REGNO_MODE_OK
 #define TARGET_HARD_REGNO_MODE_OK ez80_hard_regno_mode_ok
