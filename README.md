@@ -2,6 +2,9 @@
 
 A GCC C compiler for the TI-84 Plus CE, for use with the
 [CEdev](https://github.com/CE-Programming/toolchain) toolchain (v15 or newer).
+It is an eZ80 backend for [GCC](https://gcc.gnu.org/), the GNU Compiler
+Collection: the GCC 16.2.0 release sources with this repository's backend and
+patches added.
 
 It is a drop-in alternative to CEdev's ez80-clang. It uses the same calling
 convention, so it works with CEdev's libraries, assembly and clang-built code.
